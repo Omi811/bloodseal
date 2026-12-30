@@ -83,6 +83,7 @@
     <button class="tab active" data-tab="firewall">🛡 Agent Firewall</button>
     <button class="tab" data-tab="chaos">⚡ Fintech Chaos Gate</button>
     <button class="tab" data-tab="audit">🕵 Flight Recorder &amp; Audit</button>
+    <button class="tab" data-tab="physics">🎮 Physics Engine</button>
     <button class="tab" data-tab="runtime">⚙ Runtime Standard</button>
   </div>
 
@@ -178,6 +179,59 @@
     </div>
   </section>
 
+  <!-- TAB 5: SOFT-BODY PHYSICS & MOD WORKSHOP (BeamNG + RAGE + Steam philosophy) -->
+  <section class="panel" id="p-physics">
+    <div class="card" style="margin-bottom:14px">
+      <div class="row" style="justify-content:space-between;margin-bottom:10px">
+        <div class="row">
+          <strong style="letter-spacing:.04em">Soft-Body Node-Beam Sandbox</strong>
+          <span class="sub">· A/D drive · Space boost/shockwave · Drag any node with mouse</span>
+        </div>
+        <div class="row">
+          <button class="btn c" onclick="spawnPreset('buggy')">Buggy</button>
+          <button class="btn c" onclick="spawnPreset('bridge')">Bridge</button>
+          <button class="btn c" onclick="spawnPreset('tower')">Tower</button>
+          <button class="btn c" onclick="spawnPreset('wall')">Wall</button>
+          <button class="btn v" onclick="triggerShock()">💥 Shockwave / Boost</button>
+          <button class="btn g" onclick="signCrash()">🔏 Sign Crash Receipt</button>
+        </div>
+      </div>
+      <canvas id="physCanvas" width="1000" height="480" style="width:100%;height:auto;display:block;border-radius:12px;border:1px solid var(--ln);background:#090b10;cursor:grab"></canvas>
+      <div class="row" style="justify-content:space-between;margin-top:10px">
+        <div class="row">
+          <span class="badge info" id="phPreset">PRESET: BUGGY</span>
+          <span class="badge ok" id="phG">PEAK G: 0.0</span>
+          <span class="badge bad" id="phBroken">BROKEN: 0/0</span>
+          <span class="badge info" id="phStrain">MAX STRAIN: 0%</span>
+        </div>
+        <div class="row">
+          <button class="btn" id="btnLeft" onmousedown="DRIVE='left'" onmouseup="DRIVE='none'" onmouseleave="DRIVE='none'">◀ Drive A</button>
+          <button class="btn" id="btnRight" onmousedown="DRIVE='right'" onmouseup="DRIVE='none'" onmouseleave="DRIVE='none'">Drive D ▶</button>
+        </div>
+      </div>
+    </div>
+    <div class="grid2">
+      <div class="card">
+        <h2>Workshop Safe Mods (Zero Disk/Net Caps)</h2>
+        <div class="chips" id="safeMods">
+          <button class="btn g" data-mod="moon_gravity" onclick="toggleMod('moon_gravity')">🌙 Moon Gravity</button>
+          <button class="btn g" data-mod="turbo_torque" onclick="toggleMod('turbo_torque')">⚡ Turbo Torque</button>
+          <button class="btn g" data-mod="steel_chassis" onclick="toggleMod('steel_chassis')">🛡 Steel Chassis</button>
+          <button class="btn a" data-mod="fragile_glass" onclick="toggleMod('fragile_glass')">💎 Fragile Glass</button>
+        </div>
+      </div>
+      <div class="card">
+        <h2>Block Malware &amp; Cheat Mods (BloodSeal Gate)</h2>
+        <div class="chips">
+          <button class="btn r" onclick="toggleMod('rogue_mod')">✕ Rogue fs-delete WIT Mod</button>
+          <button class="btn r" onclick="toggleMod('loop_mod')">✕ Infinite-Loop DoS Mod</button>
+          <button class="btn r" onclick="toggleMod('bad_blueprint')">✕ NaN / Negative-Mass Car</button>
+        </div>
+      </div>
+    </div>
+    <div class="trace" id="physTrace" style="margin-bottom:14px">✦ Authoritative Rust node-beam physics ready. Drive with A/D into the crash barrier, drag nodes with mouse, or try blocking a rogue Workshop mod.</div>
+  </section>
+
   <!-- TAB 4: RUNTIME STANDARD -->
   <section class="panel" id="p-runtime">
     <div class="grid2">
@@ -231,13 +285,175 @@ function toast(msg, isBad){
   window._tt = setTimeout(() => t.style.display = "none", 2600);
 }
 
+let DRIVE = "none";
+let SHOCK_QUEUED = false;
+let GRAB = null;
+let PHYS_STATE = null;
+let PHYS_SPARKS = [];
+let PHYS_BUSY = false;
+
 for (const b of document.querySelectorAll(".tab")) {
   b.onclick = () => {
     ACTIVE_TAB = b.dataset.tab;
     document.querySelectorAll(".tab").forEach(x => x.classList.toggle("active", x === b));
     document.querySelectorAll(".panel").forEach(p => p.classList.toggle("active", p.id === "p-" + ACTIVE_TAB));
+    if (ACTIVE_TAB === "physics") loadPhys();
   };
 }
+
+async function loadPhys(){
+  try { PHYS_STATE = await api("/api/physics/state"); drawPhys(); } catch (_) {}
+}
+async function spawnPreset(preset){
+  PHYS_SPARKS = [];
+  PHYS_STATE = await api("/api/physics/preset", { preset });
+  document.getElementById("physTrace").textContent = `✦ Spawned preset: ${preset} (${PHYS_STATE.nodes.length} nodes, ${PHYS_STATE.beams.length} beams)`;
+  toast("Spawned " + preset, false);
+  drawPhys();
+  refresh();
+}
+function triggerShock(){ SHOCK_QUEUED = true; }
+async function toggleMod(mod){
+  const res = await api("/api/physics/mod", { mod });
+  document.getElementById("physTrace").textContent = `✦ ${res.gate} -> ${res.verdict}\n    ${res.detail}`;
+  toast(res.verdict + ": " + mod, !res.ok);
+  await loadPhys();
+  await refresh();
+}
+async function signCrash(){
+  const res = await api("/api/physics/sign_crash", {});
+  document.getElementById("physTrace").textContent = `✦ ${res.gate} -> ${res.verdict}\n    ${res.detail}`;
+  toast("Crash receipt signed!", !res.ok);
+  await refresh();
+}
+
+const pCanvas = document.getElementById("physCanvas");
+function canvasPt(ev){
+  const r = pCanvas.getBoundingClientRect();
+  return { x: Math.round((ev.clientX - r.left) * (pCanvas.width / r.width)), y: Math.round((ev.clientY - r.top) * (pCanvas.height / r.height)) };
+}
+pCanvas.addEventListener("mousedown", (ev) => {
+  if (!PHYS_STATE) return;
+  const pt = canvasPt(ev);
+  let best = -1, bestD = 38 * 38;
+  PHYS_STATE.nodes.forEach((n, i) => {
+    if (n.p) return;
+    const dx = n.x - pt.x, dy = n.y - pt.y;
+    const d2 = dx * dx + dy * dy;
+    if (d2 < bestD) { bestD = d2; best = i; }
+  });
+  if (best >= 0) { GRAB = { idx: best, x: pt.x, y: pt.y }; pCanvas.style.cursor = "grabbing"; }
+});
+window.addEventListener("mousemove", (ev) => {
+  if (!GRAB) return;
+  const pt = canvasPt(ev);
+  GRAB.x = Math.max(24, Math.min(976, pt.x));
+  GRAB.y = Math.max(20, Math.min(452, pt.y));
+});
+window.addEventListener("mouseup", () => { GRAB = null; pCanvas.style.cursor = "grab"; });
+window.addEventListener("keydown", (ev) => {
+  if (ACTIVE_TAB !== "physics" || ["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement.tagName)) return;
+  if (ev.key === "a" || ev.key === "A" || ev.key === "ArrowLeft") DRIVE = "left";
+  if (ev.key === "d" || ev.key === "D" || ev.key === "ArrowRight") DRIVE = "right";
+  if (ev.code === "Space") { ev.preventDefault(); SHOCK_QUEUED = true; }
+});
+window.addEventListener("keyup", (ev) => {
+  if ((ev.key === "a" || ev.key === "A" || ev.key === "ArrowLeft") && DRIVE === "left") DRIVE = "none";
+  if ((ev.key === "d" || ev.key === "D" || ev.key === "ArrowRight") && DRIVE === "right") DRIVE = "none";
+});
+
+function strainColor(s, maxS){
+  const r = Math.min(1, s / Math.max(0.01, maxS));
+  if (r < 0.45) return "#10b981";
+  if (r < 0.78) return "#f59e0b";
+  return "#ef4444";
+}
+
+function drawPhys(){
+  if (!PHYS_STATE) return;
+  const ctx = pCanvas.getContext("2d");
+  const W = pCanvas.width, H = pCanvas.height, gy = PHYS_STATE.ground_y;
+  ctx.clearRect(0, 0, W, H);
+  // Blueprint grid
+  ctx.strokeStyle = "rgba(38,45,61,.55)"; ctx.lineWidth = 1;
+  for (let x = 0; x <= W; x += 40) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke(); }
+  for (let y = 0; y <= H; y += 40) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke(); }
+  // Ground
+  ctx.fillStyle = "#121620"; ctx.fillRect(0, gy, W, H - gy);
+  ctx.strokeStyle = "#22d3ee"; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(0, gy); ctx.lineTo(W, gy); ctx.stroke();
+  // Crash barriers
+  for (const b of PHYS_STATE.barriers) {
+    ctx.fillStyle = "#241920"; ctx.fillRect(b.x, b.y, b.w, b.h);
+    ctx.strokeStyle = "#ef4444"; ctx.lineWidth = 2; ctx.strokeRect(b.x, b.y, b.w, b.h);
+    ctx.strokeStyle = "rgba(239,68,68,.35)";
+    for (let y = b.y + 10; y < b.y + b.h; y += 18) { ctx.beginPath(); ctx.moveTo(b.x, y); ctx.lineTo(b.x + b.w, y - 10); ctx.stroke(); }
+  }
+  // Beams (colored live by Hooke strain!)
+  for (const b of PHYS_STATE.beams) {
+    if (b.br) continue;
+    const na = PHYS_STATE.nodes[b.a], nb = PHYS_STATE.nodes[b.b];
+    ctx.strokeStyle = strainColor(b.s, b.m);
+    ctx.lineWidth = 3.2;
+    ctx.beginPath(); ctx.moveTo(na.x, na.y); ctx.lineTo(nb.x, nb.y); ctx.stroke();
+  }
+  // Grab tether
+  if (PHYS_STATE.grab) {
+    const gn = PHYS_STATE.nodes[PHYS_STATE.grab.idx];
+    if (gn) {
+      ctx.strokeStyle = "#22d3ee"; ctx.setLineDash([5, 5]); ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(gn.x, gn.y); ctx.lineTo(PHYS_STATE.grab.x, PHYS_STATE.grab.y); ctx.stroke();
+      ctx.setLineDash([]);
+    }
+  }
+  // Nodes / Wheels
+  for (const n of PHYS_STATE.nodes) {
+    if (n.w) {
+      ctx.fillStyle = "#171c28"; ctx.beginPath(); ctx.arc(n.x, n.y, n.r, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = "#a78bfa"; ctx.lineWidth = 4; ctx.stroke();
+      ctx.fillStyle = "#22d3ee"; ctx.beginPath(); ctx.arc(n.x, n.y, 4.5, 0, Math.PI * 2); ctx.fill();
+    } else {
+      ctx.fillStyle = n.p ? "#f59e0b" : "#eef2f7";
+      ctx.beginPath(); ctx.arc(n.x, n.y, n.r * 0.72, 0, Math.PI * 2); ctx.fill();
+    }
+  }
+  // Sparks on beam snap
+  for (const sp of (PHYS_STATE.sparks || [])) {
+    for (let i = 0; i < 6; i++) {
+      const a = Math.random() * Math.PI * 2, spd = 1.5 + Math.random() * 3.5;
+      PHYS_SPARKS.push({ x: sp.x, y: sp.y, vx: Math.cos(a) * spd, vy: Math.sin(a) * spd - 1.5, life: 22 });
+    }
+  }
+  PHYS_SPARKS = PHYS_SPARKS.filter(p => p.life > 0);
+  for (const p of PHYS_SPARKS) {
+    p.x += p.vx; p.y += p.vy; p.vy += 0.14; p.life--;
+    ctx.fillStyle = `rgba(251,191,36,${p.life / 22})`;
+    ctx.fillRect(p.x - 2, p.y - 2, 4, 4);
+  }
+  // HUD badges
+  document.getElementById("phPreset").textContent = "PRESET: " + PHYS_STATE.preset.toUpperCase();
+  document.getElementById("phG").textContent = "PEAK G: " + PHYS_STATE.peak_g.toFixed(1);
+  document.getElementById("phBroken").textContent = `BROKEN: ${PHYS_STATE.broken}/${PHYS_STATE.total_beams}`;
+  document.getElementById("phStrain").textContent = `MAX STRAIN: ${Math.round(PHYS_STATE.max_strain * 100)}%`;
+  const mods = new Set(PHYS_STATE.mods || []);
+  for (const btn of document.querySelectorAll("#safeMods [data-mod]")) {
+    btn.classList.toggle("v", mods.has(btn.dataset.mod));
+  }
+}
+
+setInterval(async () => {
+  if (ACTIVE_TAB !== "physics" || PHYS_BUSY) return;
+  PHYS_BUSY = true;
+  try {
+    const sw = SHOCK_QUEUED ? "true" : "false";
+    SHOCK_QUEUED = false;
+    const payload = { drive: DRIVE, shockwave: sw, grab_on: GRAB ? "true" : "false" };
+    if (GRAB) { payload.gidx = GRAB.idx; payload.gx = GRAB.x; payload.gy = GRAB.y; }
+    PHYS_STATE = await api("/api/physics/step", payload);
+    drawPhys();
+  } catch (_) {}
+  PHYS_BUSY = false;
+}, 34);
 
 async function api(path, body){
   const opt = body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {};

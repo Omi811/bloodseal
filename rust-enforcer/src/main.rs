@@ -8,6 +8,7 @@
 //! - Atomic ledger writes + rollback + SHA-256 hash-chained `audit.jsonl`
 
 mod extras;
+mod physics;
 mod play;
 mod server;
 

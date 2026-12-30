@@ -9,7 +9,8 @@ One zero-framework Rust binary (`bloodseal-enforcer serve --port 7777`) serving 
 1. **🛡 Agent Firewall:** Clickable attack simulator (`shell.exec`, `net.exfil`, `../../secret.env`, forged Ed25519 sig, rogue WIT component), custom policy runner, and **live Approve/Kill human confirmation queue**.
 2. **⚡ Fintech Chaos Gate:** Fires real 8-event UPI/webhook storms (duplicate retries, forged receipt, over-refund via Wasmtime, undeclared `fs.delete`) with live ledger meter & Ed25519 pubkey receipt card.
 3. **🕵 Flight Recorder & Audit:** Search bar, event filter pills, **time-travel `Seq A` vs `Seq B` diff**, live **`Tamper Seq #2` → `CHAIN: BROKEN @ #2`**, **`Restore Chain`**, and `audit.jsonl` download.
-4. **⚙ Runtime Standard:** 5-tier / 10-language map + copy-paste CLI reference.
+4. **🎮 Physics Engine (Step 1):** Real authoritative Rust 2D **soft-body node-beam physics** (`rust-enforcer/src/physics.rs` — Hooke's law springs, dampers, plastic crumpling, beam snapping, crash barrier, **BeamNG-style mouse node grabber**, `A`/`D`/`Space` driving), **4 presets** (`Buggy`, `Bridge`, `Tower`, `Wall`), **Steam Workshop-style safe mods** (`Moon Gravity`, `Turbo Torque`, `Steel Chassis`, `Fragile Glass`), **blocked malware/cheat mods** (`rogue_component.wasm`, `loop_guest.wasm` fuel kill, negative-mass blueprint), and **Ed25519 Signed Crash Receipts**.
+5. **⚙ Runtime Standard:** 5-tier / 10-language map + copy-paste CLI reference.
 
 ## Stack
 
