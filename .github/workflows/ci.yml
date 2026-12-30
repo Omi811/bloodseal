@@ -37,6 +37,7 @@ jobs:
         run: |
           cargo test
           cargo build
+          ./target/debug/bloodseal-enforcer play --demo
 
       - name: Build & validate WIT WebAssembly components
         working-directory: wasm-guest

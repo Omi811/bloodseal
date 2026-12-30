@@ -7,6 +7,8 @@
 //! - Multi-domain enforcement: `refund-settlement-v1`, `mcp-firewall-v1`, `file-cleanup-v1`
 //! - Atomic ledger writes + rollback + SHA-256 hash-chained `audit.jsonl`
 
+mod play;
+
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -69,7 +71,7 @@ fn sha256_bytes(data: &[u8]) -> [u8; 32] {
 }
 
 fn to_hex(bytes: &[u8]) -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() }
-fn sha256_hex(data: &[u8]) -> String { to_hex(&sha256_bytes(data)) }
+pub(crate) fn sha256_hex(data: &[u8]) -> String { to_hex(&sha256_bytes(data)) }
 
 fn from_hex(s: &str) -> Result<Vec<u8>, String> {
     let clean = s.trim();
@@ -80,7 +82,7 @@ fn from_hex(s: &str) -> Result<Vec<u8>, String> {
         .collect()
 }
 
-fn const_time_eq(a: &str, b: &str) -> bool {
+pub(crate) fn const_time_eq(a: &str, b: &str) -> bool {
     let (ab, bb) = (a.as_bytes(), b.as_bytes());
     if ab.len() != bb.len() { return false; }
     ab.iter().zip(bb).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
@@ -88,7 +90,7 @@ fn const_time_eq(a: &str, b: &str) -> bool {
 
 // --- Tiny JSON parser (strings, u64, bool, string arrays, objects) ---
 #[derive(Debug, Clone)]
-enum Json { Str(String), Num(u64), Arr(Vec<Json>), Obj(BTreeMap<String, Json>) }
+pub(crate) enum Json { Str(String), Num(u64), Arr(Vec<Json>), Obj(BTreeMap<String, Json>) }
 
 impl Json {
     fn as_str(&self) -> Result<&str, String> {
@@ -175,7 +177,7 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn parse_json(text: &str) -> Result<Json, String> {
+pub(crate) fn parse_json(text: &str) -> Result<Json, String> {
     let mut p = Parser { s: text.as_bytes(), i: 0 };
     let v = p.parse_val()?; p.ws();
     if p.i != p.s.len() { return Err("trailing characters".into()); }
@@ -188,28 +190,28 @@ fn json_escape(s: &str) -> String {
 
 // --- Domain types & Ed25519 receipt helpers ---
 #[derive(Debug)]
-struct Policy {
-    spec: String,
-    initial_charged: u64,
-    max_amount: u64,
-    allowed_caps: BTreeSet<String>,
-    forbidden_caps: BTreeSet<String>,
-    sandbox_root: Option<String>,
+pub(crate) struct Policy {
+    pub(crate) spec: String,
+    pub(crate) initial_charged: u64,
+    pub(crate) max_amount: u64,
+    pub(crate) allowed_caps: BTreeSet<String>,
+    pub(crate) forbidden_caps: BTreeSet<String>,
+    pub(crate) sandbox_root: Option<String>,
 }
 
 #[derive(Debug)]
-struct Receipt {
-    spec: String,
-    verdict: String,
-    states_checked: u64,
-    max_amount: u64,
-    caps: BTreeSet<String>,
-    pubkey: String,
-    signature: String,
+pub(crate) struct Receipt {
+    pub(crate) spec: String,
+    pub(crate) verdict: String,
+    pub(crate) states_checked: u64,
+    pub(crate) max_amount: u64,
+    pub(crate) caps: BTreeSet<String>,
+    pub(crate) pubkey: String,
+    pub(crate) signature: String,
 }
 
 #[derive(Debug, Clone)]
-struct Ledger { charged: u64, refunded: u64, seen_keys: BTreeSet<String> }
+pub(crate) struct Ledger { pub(crate) charged: u64, pub(crate) refunded: u64, pub(crate) seen_keys: BTreeSet<String> }
 
 fn receipt_payload(spec: &str, verdict: &str, states: u64, max_amount: u64, caps: &BTreeSet<String>) -> String {
     let csv = caps.iter().cloned().collect::<Vec<_>>().join(",");
@@ -228,7 +230,7 @@ fn load_verifying_key(path: &Path) -> Result<VerifyingKey, String> {
     VerifyingKey::from_bytes(&arr).map_err(|e| format!("invalid Ed25519 pubkey: {e}"))
 }
 
-fn sign_receipt(sk: &SigningKey, spec: &str, verdict: &str, states: u64, max_amount: u64, caps: &BTreeSet<String>) -> Receipt {
+pub(crate) fn sign_receipt(sk: &SigningKey, spec: &str, verdict: &str, states: u64, max_amount: u64, caps: &BTreeSet<String>) -> Receipt {
     let payload = receipt_payload(spec, verdict, states, max_amount, caps);
     let sig: Signature = sk.sign(payload.as_bytes());
     Receipt {
@@ -347,7 +349,7 @@ fn load_receipt(path: &Path) -> Result<Receipt, String> {
     })
 }
 
-fn load_ledger(path: &Path, initial_charged: u64) -> Result<Ledger, String> {
+pub(crate) fn load_ledger(path: &Path, initial_charged: u64) -> Result<Ledger, String> {
     if !path.exists() { return Ok(Ledger { charged: initial_charged, refunded: 0, seen_keys: BTreeSet::new() }); }
     let m = parse_json(&fs::read_to_string(path).map_err(|e| e.to_string())?)?.as_obj()?.clone();
     Ok(Ledger {
@@ -366,7 +368,7 @@ fn save_ledger_atomic(path: &Path, l: &Ledger) -> Result<(), String> {
 }
 
 // --- Append-only hash-chained audit log ---
-const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+pub(crate) const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 fn append_log(log_path: &Path, event: &str, detail: &str) -> Result<String, String> {
     let (seq, prev) = if log_path.exists() {
@@ -421,7 +423,7 @@ fn wasm_decide_refund(wasmtime_bin: &str, component: &Path, snapshot: &Ledger, k
 }
 
 // --- Gate 3 Domain 1: Idempotent refund settlement ---
-fn enforce_refund(
+pub(crate) fn enforce_refund(
     trusted_pk: &VerifyingKey,
     policy: &Policy,
     receipt: &Receipt,
@@ -488,7 +490,7 @@ fn is_inside_sandbox(root: &str, target: &str) -> bool {
     norm_target == norm_root || norm_target.starts_with(&format!("{norm_root}/"))
 }
 
-fn enforce_action(
+pub(crate) fn enforce_action(
     trusted_pk: &VerifyingKey,
     policy: &Policy,
     receipt: &Receipt,
@@ -580,6 +582,7 @@ fn main() -> ExitCode {
             let status = enforce_action(&pk, &policy, &receipt, cedar, Path::new(flag(&args, "--log")?), flag(&args, "--cap")?, flag(&args, "--target")?, has_flag(&args, "--confirmed"))?;
             Ok(status.into())
         })(),
+        Some("play") => play::run_play(&args),
         Some("verify-log") => (|| -> Result<String, String> {
             let n = verify_log(Path::new(flag(&args, "--log")?))?;
             Ok(format!("LOG_OK entries={n}"))
@@ -589,7 +592,7 @@ fn main() -> ExitCode {
             verify_log(log_path)?;
             fs::read_to_string(log_path).map_err(|e| e.to_string())
         })(),
-        _ => Err("usage: bloodseal-enforcer <keygen|sign|execute|check-action|verify-log|replay> ...".into()),
+        _ => Err("usage: bloodseal-enforcer <play|keygen|sign|execute|check-action|verify-log|replay> ...".into()),
     };
     match res {
         Ok(msg) => { println!("{msg}"); ExitCode::SUCCESS }

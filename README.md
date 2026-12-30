@@ -33,6 +33,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build_components.ps1
 cd ..
 ```
 
+### Play **"Break the Vault"** (interactive Rust arcade + time-travel tamper scrubber)
+```powershell
+.\rust-enforcer\target\debug\bloodseal-enforcer.exe play
+# or non-interactive showcase:
+.\rust-enforcer\target\debug\bloodseal-enforcer.exe play --demo
+```
+Supports quick chips `[1]`–`[8]` (valid refund, duplicate webhook, forged Ed25519 sig, over-refund, `shell.exec`, `../../secret.env`, unconfirmed `fs.trash`, rogue WIT component), Gemini-style step traces + `[g]` explanations, natural-language commands (`refund 25 key k4`, `exec whoami`, `read ../../.env`, `trash confirm`, `tamper 2`), and `[t]` time-travel tamper-ripple scrubbing.
+
 ### Run **all 3 domains** offline + generate `audit_cockpit.html`
 ```powershell
 py demo_loop.py --offline --inject-bug --domain all --out .\run_out
