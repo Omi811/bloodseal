@@ -64,7 +64,7 @@ jobs:
       - name: Typecheck & simulate Quint spec
         run: |
           quint typecheck specs/refund_dist.qnt
-          quint run --invariant=neverOverRefunded --max-steps=12 --max-samples=200 specs/refund_dist.qnt
+          quint run --backend=typescript --invariant=neverOverRefunded --max-steps=12 --max-samples=200 specs/refund_dist.qnt
 
       - name: Run full v0.5 multi-domain suite
         run: python3 demo_loop.py --offline --inject-bug --domain all
