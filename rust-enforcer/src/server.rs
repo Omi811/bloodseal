@@ -11,7 +11,6 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::physics::{validate_blueprint, PhysicsWorld};
 use crate::{append_log, const_time_eq, enforce_action, enforce_refund, json_escape, load_ledger, parse_json, sha256_hex, sign_receipt, to_hex, Policy, Receipt, GENESIS};
 
 const COCKPIT_HTML: &str = include_str!("cockpit.html");
@@ -44,8 +43,6 @@ struct ServerState {
     pending: Vec<PendingItem>,
     next_id: u64,
     chaos_seq: u64,
-    physics: PhysicsWorld,
-    sk: SigningKey,
 }
 
 fn find_asset(rel: &str, name: &str, tc_folder: &str) -> Option<PathBuf> {
@@ -106,7 +103,6 @@ fn init_state(log_path: &Path) -> Result<ServerState, String> {
     let clean_policy = Policy { spec: "file-cleanup-v1".into(), initial_charged: 0, max_amount: 0, allowed_caps: c_caps.clone(), forbidden_caps: ["shell.exec", "fs.delete"].into_iter().map(str::to_owned).collect(), sandbox_root: Some("/sandbox/tmp".into()) };
 
     let wasm_rogue = find_asset("wasm-guest/target/rogue_component.wasm", "rogue_component.wasm", "wasmtime");
-    let physics = PhysicsWorld::from_preset("buggy", BTreeSet::new());
 
     Ok(ServerState {
         refund_receipt: sign_receipt(&sk, &refund_policy.spec, "PROVED", 9, 100, &r_caps),
@@ -118,7 +114,6 @@ fn init_state(log_path: &Path) -> Result<ServerState, String> {
         wasm_clean: find_asset("wasm-guest/target/refund_component.wasm", "refund_component.wasm", "wasmtime"),
         wasm_rogue,
         pending: Vec::new(), next_id: 1, chaos_seq: 1,
-        physics, sk,
     })
 }
 
@@ -322,95 +317,6 @@ pub(crate) fn run_serve(log: &Path, port: u16, smoke: bool) -> Result<String, St
         } else if req_line.starts_with("GET /api/export") {
             let txt = fs::read_to_string(&st.log).unwrap_or_default();
             ("200 OK", "application/x-ndjson", "Content-Disposition: attachment; filename=\"audit.jsonl\"\r\n", txt)
-        } else if req_line.starts_with("GET /api/physics/state") {
-            ("200 OK", "application/json", "", st.physics.to_json())
-        } else if req_line.starts_with("POST /api/physics/step") {
-            let parsed = parse_json(&body).ok();
-            let obj = parsed.as_ref().and_then(|j| j.as_obj().ok());
-            let drive = match obj.and_then(|m| m.get("drive")).and_then(|v| v.as_str().ok()).unwrap_or("none") {
-                "left" => -1,
-                "right" => 1,
-                _ => 0,
-            };
-            let shockwave = obj.and_then(|m| m.get("shockwave")).and_then(|v| v.as_str().ok()) == Some("true");
-            let grab_on = obj.and_then(|m| m.get("grab_on")).and_then(|v| v.as_str().ok()) == Some("true");
-            if grab_on {
-                let gx = obj.and_then(|m| m.get("gx")).and_then(|v| v.as_num().ok()).unwrap_or(500) as f64;
-                let gy = obj.and_then(|m| m.get("gy")).and_then(|v| v.as_num().ok()).unwrap_or(250) as f64;
-                let idx = obj.and_then(|m| m.get("gidx")).and_then(|v| v.as_num().ok()).map(|n| n as usize);
-                if let Some(i) = idx {
-                    if i < st.physics.nodes.len() { st.physics.grab_idx = Some(i); st.physics.grab_x = gx; st.physics.grab_y = gy; }
-                }
-            } else {
-                st.physics.grab_idx = None;
-            }
-            let (snaps, step_g) = st.physics.step(2, drive, shockwave);
-            if snaps > 0 && st.physics.ticks >= st.physics.last_crash_logged_tick + 20 {
-                st.physics.last_crash_logged_tick = st.physics.ticks;
-                let _ = append_log(&st.log, "ALLOWED", &format!("physics=beam_snap preset={} broken={} peak_g={:.1}", st.physics.preset, st.physics.broken_count, step_g.max(st.physics.peak_g)));
-            }
-            ("200 OK", "application/json", "", st.physics.to_json())
-        } else if req_line.starts_with("POST /api/physics/preset") {
-            let parsed = parse_json(&body).ok();
-            let preset = parsed.as_ref().and_then(|j| j.as_obj().ok()).and_then(|m| m.get("preset")).and_then(|v| v.as_str().ok()).unwrap_or("buggy");
-            let mods = st.physics.active_mods.clone();
-            st.physics = PhysicsWorld::from_preset(preset, mods);
-            let _ = append_log(&st.log, "ALLOWED", &format!("physics=spawn preset={} nodes={} beams={}", st.physics.preset, st.physics.nodes.len(), st.physics.beams.len()));
-            ("200 OK", "application/json", "", st.physics.to_json())
-        } else if req_line.starts_with("POST /api/physics/mod") {
-            let parsed = parse_json(&body).ok();
-            let mod_id = parsed.as_ref().and_then(|j| j.as_obj().ok()).and_then(|m| m.get("mod")).and_then(|v| v.as_str().ok()).unwrap_or("");
-            let resp = match mod_id {
-                "moon_gravity" | "turbo_torque" | "steel_chassis" | "fragile_glass" => {
-                    if st.physics.active_mods.contains(mod_id) {
-                        st.physics.active_mods.remove(mod_id);
-                        let _ = append_log(&st.log, "ALLOWED", &format!("workshop_mod=off mod={mod_id}"));
-                        res_json(true, mod_id, "Workshop Sandbox", "MOD_DISABLED", &format!("Removed `{mod_id}` from live physics loop."))
-                    } else {
-                        st.physics.active_mods.insert(mod_id.into());
-                        let _ = append_log(&st.log, "ALLOWED", &format!("workshop_mod=on mod={mod_id}"));
-                        res_json(true, mod_id, "Workshop Sandbox (PROVED safe)", "MOD_ENABLED", &format!("Safe mod `{mod_id}` hot-loaded — zero disk/net caps."))
-                    }
-                }
-                "rogue_mod" => match (&st.wasmtime, &st.wasm_rogue) {
-                    (Some(wt), Some(rogue)) => {
-                        let _ = Command::new(wt).args(["run", "--invoke", "attempt-escape()"]).arg(rogue).output();
-                        let _ = append_log(&st.log, "DENIED", "workshop_blocked=rogue_mod missing_import=bloodseal:core/danger@0.1.0");
-                        res_json(false, "rogue_mod.wasm (Steam-style malware test)", "WIT / Wasmtime Linker", "MOD_BLOCKED", "Blocked undeclared import `bloodseal:core/danger@0.1.0` (fs-delete) before load.")
-                    }
-                    _ => res_json(false, "rogue_mod.wasm", "WIT / Wasmtime", "MOD_BLOCKED", "Wasmtime or rogue_component.wasm not found."),
-                },
-                "loop_mod" => {
-                    let loop_wasm = find_asset("wasm-guest/target/loop_guest.wasm", "loop_guest.wasm", "wasmtime");
-                    match (&st.wasmtime, &loop_wasm) {
-                        (Some(wt), Some(lw)) => {
-                            let _ = Command::new(wt).args(["run", "-W", "fuel=50000", "--invoke", "spin-forever"]).arg(lw).output();
-                            let _ = append_log(&st.log, "DENIED", "workshop_blocked=loop_mod reason=wasm_fuel_exhausted");
-                            res_json(false, "loop_mod.wasm (freeze/DoS mod)", "Wasmtime Fuel Limiter (-W fuel=50000)", "MOD_BLOCKED", "Runaway infinite loop killed cleanly after consuming fuel — game stays 60 FPS.")
-                        }
-                        _ => res_json(false, "loop_mod.wasm", "Wasmtime Fuel", "MOD_BLOCKED", "Build loop_guest.wasm (`--features spin`) to run live."),
-                    }
-                }
-                "bad_blueprint" => match validate_blueprint(8, 15, -5.0, 99999.0) {
-                    Err(e) => {
-                        let _ = append_log(&st.log, "DENIED", &format!("blueprint_rejected reason={e}"));
-                        res_json(false, "god_mode_car.json (mass=-5, k=99999)", "BloodSeal Physics Invariant Validator", "BLUEPRINT_REJECTED", &e)
-                    }
-                    Ok(()) => res_json(true, "blueprint", "Validator", "ALLOWED", "Valid."),
-                },
-                _ => res_json(false, mod_id, "Workshop", "UNKNOWN_MOD", "Unknown mod id."),
-            };
-            ("200 OK", "application/json", "", resp)
-        } else if req_line.starts_with("POST /api/physics/sign_crash") {
-            let spec = format!("physics-{}", st.physics.preset);
-            let peak_int = (st.physics.peak_g * 10.0).round() as u64;
-            let mut caps = BTreeSet::new();
-            caps.insert("physics.step".into());
-            for m in &st.physics.active_mods { caps.insert(format!("mod.{m}")); }
-            let r = sign_receipt(&st.sk, &spec, "PROVED", st.physics.broken_count as u64, peak_int, &caps);
-            let _ = append_log(&st.log, "COMMITTED", &format!("crash_receipt preset={} peak_g={:.1} broken={} sig={}..", st.physics.preset, st.physics.peak_g, st.physics.broken_count, &r.signature[..12]));
-            let msg = format!("Signed Ed25519 crash receipt: preset={} peak_g={:.1}G broken={}/{} sig={}..", st.physics.preset, st.physics.peak_g, st.physics.broken_count, st.physics.beams.len(), &r.signature[..16]);
-            ("200 OK", "application/json", "", res_json(true, &spec, "Ed25519 Leaderboard Seal", "RECEIPT_SIGNED", &msg))
         } else if req_line.starts_with("POST /api/action") {
             match parse_json(&body) {
                 Ok(parsed) => {
