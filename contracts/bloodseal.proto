@@ -1,0 +1,29 @@
+syntax = "proto3";
+package bloodseal.v1;
+
+// Shared wire contract across Proposer (BAML/AI), Verifier (Blood/Lean/Quint),
+// and Enforcer (Rust/Wasmtime).
+message CapabilityReceipt {
+  uint32 version = 1;
+  string spec = 2;
+  string verdict = 3; // "PROVED" | "VIOLATED" | "BOUNDED"
+  uint64 states_checked = 4;
+  uint64 max_amount = 5;
+  repeated string caps = 6;
+  string digest = 7; // hex SHA-256 (upgrade to Ed25519 signature in v0.2)
+}
+
+message Counterexample {
+  string spec = 1;
+  string failure = 2;
+  repeated string steps = 3;
+  uint64 states_checked = 4;
+}
+
+message AuditEntry {
+  uint64 seq = 1;
+  string event = 2;
+  string detail = 3;
+  string prev_hash = 4;
+  string hash = 5;
+}

@@ -1,0 +1,25 @@
+# Build outputs & caches
+target/
+**/target/
+__pycache__/
+*.py[cod]
+*.wasm
+!wasm-guest/src/**
+
+# Runtime artifacts (may contain receipts or local audit trails)
+run_out/
+receipt*.json
+ledger.json
+audit.jsonl
+audit.db
+*.tmp
+
+# Secrets & local environment
+.env
+.env.*
+*.key
+*.pem
+
+# Local Blood store/cache
+.blood/
+*.blood-cache/

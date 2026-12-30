@@ -1,0 +1,31 @@
+package bloodseal:core@0.1.0;
+
+/// Strict capability boundary between the Verifier/Sandbox and the Rust Enforcer.
+/// A Wasm proposal literally cannot call any host import missing from its receipt.
+interface ledger {
+    record refund-request {
+        order-id: string,
+        key: string,
+        amount: u64,
+    }
+
+    enum outcome {
+        committed,
+        noop-idempotent,
+        denied,
+        rolled-back,
+    }
+
+    read-refunded: func(order-id: string) -> u64;
+    refund: func(req: refund-request) -> outcome;
+}
+
+interface audit {
+    record-event: func(event: string, detail: string);
+}
+
+world proposal {
+    import ledger;
+    import audit;
+    export run: func(order-id: string, key: string, amount: u64) -> string;
+}

@@ -1,0 +1,6 @@
+{
+  "spec": "refund-settlement-v1",
+  "initial_charged": 100,
+  "max_amount": 100,
+  "allowed_caps": ["ledger.read", "payment.refund"]
+}

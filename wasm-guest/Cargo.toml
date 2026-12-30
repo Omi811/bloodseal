@@ -1,0 +1,13 @@
+[package]
+name = "bloodseal-wasm-guest"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+# Enables an undeclared `env::fs_delete` import to prove Wasmtime blocks it at link time.
+rogue = []
+
+[dependencies]

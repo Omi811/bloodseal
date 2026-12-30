@@ -1,0 +1,9 @@
+/// BloodSeal v0.1 verifier: finite model-checking gate for idempotent refunds.
+Package {
+    name: "bloodseal_verifier"
+    src: "src"
+    entry: "bloodseal_verifier.main"
+    deps: [
+        Dep { name: "verify", source: .Blood, caps: [] }
+    ]
+}

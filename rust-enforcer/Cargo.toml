@@ -1,0 +1,7 @@
+[package]
+name = "bloodseal-enforcer"
+version = "0.1.0"
+edition = "2021"
+
+# Zero external crates: pure std + FIPS 180-4 SHA-256 for offline tamper-evident checks.
+[dependencies]

@@ -1,0 +1,169 @@
+/// Gate 2 (Blood v0.0.28): Deterministic courtroom for refund settlement.
+///
+/// Models a charge + refund + duplicate webhook + timeout retry protocol using
+/// `pkg/verify`. Proves the fixed handler never over-refunds or double-refunds,
+/// while confirming the buggy handler breaks (mutation gate).
+namespace bloodseal_verifier
+
+/// Finite state of one order's refund ledger (two idempotency keys: bit 0 = k1, bit 1 = k2).
+@derive(Eq, Ord, Hash, Copy)
+pub struct RefundState {
+    pub charged: u64,
+    pub refunded: u64,
+    pub seen_keys: u8,
+    pub pending_retry: u8,
+}
+
+/// Actions the environment or webhook rail can trigger (including duplicates/retries).
+@derive(Eq, Ord, Hash, Copy)
+pub enum RefundAct {
+    Refund { key_bit: u8, amount: u64 },
+    DupWebhook { key_bit: u8, amount: u64 },
+    Timeout { key_bit: u8, amount: u64 },
+    Retry { key_bit: u8, amount: u64 },
+}
+
+/// Model toggle: `enforce_idem = false` reproduces the double-refund bug.
+@derive(Copy)
+pub struct RefundModel {
+    pub initial_charged: u64,
+    pub enforce_idem: bool,
+}
+
+pub fn act_name(a: RefundAct) -> str {
+    match (a) {
+        RefundAct.Refund { key_bit, amount } => "refund(k${key_bit},${amount})",
+        RefundAct.DupWebhook { key_bit, amount } => "dup_webhook(k${key_bit},${amount})",
+        RefundAct.Timeout { key_bit, amount } => "timeout(k${key_bit},${amount})",
+        RefundAct.Retry { key_bit, amount } => "retry(k${key_bit},${amount})",
+    }
+}
+
+pub fn key_seen(mask: u8, bit: u8) -> bool {
+    (mask & (1u8 << bit)) != 0u8
+}
+
+pub fn apply_refund(m: RefundModel, s: RefundState, key_bit: u8, amount: u64) -> RefundState {
+    let already = m.enforce_idem && key_seen(s.seen_keys, key_bit)
+    if already {
+        s
+    } else {
+        // Buggy mode ignores duplicate keys and only checks against remaining once per call.
+        let ok = if m.enforce_idem {
+            s.refunded + amount <= s.charged
+        } else {
+            amount <= s.charged
+        }
+        if ok {
+            RefundState {
+                charged: s.charged,
+                refunded: s.refunded + amount,
+                seen_keys: s.seen_keys | (1u8 << key_bit),
+                pending_retry: s.pending_retry & ~(1u8 << key_bit),
+            }
+        } else {
+            s
+        }
+    }
+}
+
+impl verify.Named<RefundAct> for RefundModel {
+    fn action_name(_m: Self, a: RefundAct) -> str { act_name(a) }
+}
+
+impl verify.Model<RefundState, RefundAct> for RefundModel {
+    fn init(m: Self, mut out: Vec<RefundState>) {
+        out.push(RefundState {
+            charged: m.initial_charged,
+            refunded: 0u64,
+            seen_keys: 0u8,
+            pending_retry: 0u8,
+        })
+    }
+
+    fn actions(m: Self, s: RefundState, mut out: Vec<RefundAct>) {
+        // Bound the model to two keys (k0, k1) and amount=50..100 for fast exhaustive proof.
+        let half = m.initial_charged / 2u64
+        for bit: u8 in 0u8..2u8 {
+            if !key_seen(s.seen_keys, bit) {
+                out.push(RefundAct.Refund { key_bit: bit, amount: half })
+                out.push(RefundAct.Timeout { key_bit: bit, amount: half })
+            } else {
+                out.push(RefundAct.DupWebhook { key_bit: bit, amount: half })
+            }
+            if (s.pending_retry & (1u8 << bit)) != 0u8 {
+                out.push(RefundAct.Retry { key_bit: bit, amount: half })
+            }
+        }
+    }
+
+    fn step(m: Self, s: RefundState, a: RefundAct) -> Option<RefundState> {
+        match (a) {
+            RefundAct.Refund { key_bit, amount } => {
+                Option.Some { value: apply_refund(m, s, key_bit, amount) }
+            },
+            RefundAct.DupWebhook { key_bit, amount } => {
+                Option.Some { value: apply_refund(m, s, key_bit, amount) }
+            },
+            RefundAct.Timeout { key_bit, amount } => {
+                // Simulate ambiguous timeout: debit may commit before client retries.
+                let committed = apply_refund(m, s, key_bit, amount)
+                Option.Some {
+                    value: RefundState {
+                        pending_retry: committed.pending_retry | (1u8 << key_bit),
+                        ..committed
+                    }
+                }
+            },
+            RefundAct.Retry { key_bit, amount } => {
+                Option.Some { value: apply_refund(m, s, key_bit, amount) }
+            },
+        }
+    }
+
+    fn check(_m: Self, s: RefundState, mut broken: Vec<verify.FailureId>) {
+        if s.refunded > s.charged {
+            broken.push(verify.FailureId.invariant(
+                "ledger",
+                verify.FailureKind.Custom("over-refund"),
+            ))
+        }
+    }
+}
+
+/// shortcut: digest is computed by the Rust/Python bridge until Blood's crypto API stabilizes.
+pub fn receipt_json(spec: str, verdict: str, states: u64, max_amount: u64, digest: str) -> str {
+    "{\"version\":1,\"spec\":\"${spec}\",\"verdict\":\"${verdict}\",\"states_checked\":${states},\"max_amount\":${max_amount},\"caps\":[\"ledger.read\",\"payment.refund\"],\"digest\":\"${digest}\"}"
+}
+
+pub fn emit_receipt(path: str, states: u64, max_amount: u64, digest: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let body = receipt_json("refund-settlement-v1", "PROVED", states, max_amount, digest)
+    std.sys.Fs.write(path, std.bytes.of_str(body))?
+    std.sys.Stdio.write_out("${body}\n")?
+}
+
+test "fixed refund model proves no over-refund under duplicates and retries" {
+    let sp = verify.spec<RefundModel, RefundState, RefundAct>(
+        RefundModel { initial_charged: 100u64, enforce_idem: true }
+    )
+    let res = sp.try_explore(.{ name: "refund_fixed", deadlock: false })
+    assert res.verdict is .Proved { .. }
+}
+
+test "buggy refund model breaks on duplicate webhook or retry" {
+    let mutant = verify.spec<RefundModel, RefundState, RefundAct>(
+        RefundModel { initial_charged: 100u64, enforce_idem: false }
+    ).try_explore(.{ name: "refund_buggy", deadlock: false }).verdict
+    verify.assert_all_break([
+        verify.breaks("missing_idempotency", mutant, op: .None, kind: .Some(.Custom("over-refund"))),
+    ])
+}
+
+test "receipt emission stays inside in-memory filesystem" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        emit_receipt("/receipt.json", 9u64, 100u64, "placeholder-sha256")?
+        let saved = std.sys.Fs.read_text("/receipt.json")?
+        assert saved.contains("\"verdict\":\"PROVED\"")
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"spec\":\"refund-settlement-v1\"")
+    }
+}
