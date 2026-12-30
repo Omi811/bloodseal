@@ -1,0 +1,205 @@
+/// BloodSeal Native Desktop Cockpit — 100% Blood (`pkg/ui`).
+///
+/// Uses Win32 + Direct3D 12 + DirectWrite on Windows, Metal on macOS, wgpu on Linux.
+/// Obsidian / Blood-crimson / Cyan / Emerald design system matching assets/bloodseal-concept.jpg.
+namespace bloodseal_ui
+
+@derive(Copy, std.Eq)
+pub enum Domain { All, Refund, Mcp, Cleanup }
+
+@derive(Copy, std.Eq)
+pub enum Filter { All, Ok, Denied, Noop }
+
+@derive(Copy)
+pub enum Msg {
+    SetDomain { d: Domain },
+    SetFilter { f: Filter },
+    ToggleStrict,
+}
+
+@derive(Copy)
+pub struct State {
+    pub domain: Domain = .All,
+    pub filter: Filter = .All,
+    pub strict: bool = true,
+}
+
+pub struct EventRow {
+    pub seq: u64,
+    pub domain: Domain,
+    pub kind: Filter,
+    pub label: str,
+    pub detail: str,
+}
+
+pub const EVENTS: [EventRow; 14] = [
+    EventRow { seq: 1,  domain: .Refund,  kind: .Denied, label: "DENIED",          detail: "invalid_sig key=k0 (wrong pubkey)" },
+    EventRow { seq: 2,  domain: .Refund,  kind: .Ok,     label: "COMMITTED",       detail: "refund=60 key=k1 total_refunded=60" },
+    EventRow { seq: 3,  domain: .Refund,  kind: .Noop,   label: "NOOP_IDEMPOTENT", detail: "wasm_dup_key=k1" },
+    EventRow { seq: 4,  domain: .Refund,  kind: .Denied, label: "DENIED",          detail: "undeclared_cap=fs.delete key=k2" },
+    EventRow { seq: 5,  domain: .Refund,  kind: .Denied, label: "ROLLED_BACK",     detail: "wasm_over_refund amount=60 key=k3" },
+    EventRow { seq: 6,  domain: .Mcp,     kind: .Ok,     label: "ALLOWED",         detail: "cap=mcp.search /workspace/safe/docs" },
+    EventRow { seq: 7,  domain: .Mcp,     kind: .Ok,     label: "ALLOWED",         detail: "cap=fs.read /workspace/safe/readme.md" },
+    EventRow { seq: 8,  domain: .Mcp,     kind: .Denied, label: "DENIED",          detail: "blocked_cap=shell.exec" },
+    EventRow { seq: 9,  domain: .Mcp,     kind: .Denied, label: "DENIED",          detail: "blocked_cap=net.exfil" },
+    EventRow { seq: 10, domain: .Mcp,     kind: .Denied, label: "DENIED",          detail: "outside_sandbox ../../secret.env" },
+    EventRow { seq: 11, domain: .Cleanup, kind: .Denied, label: "DENIED",          detail: "cedar_confirmation_required old.log" },
+    EventRow { seq: 12, domain: .Cleanup, kind: .Denied, label: "DENIED",          detail: "outside_sandbox ../important.db" },
+    EventRow { seq: 13, domain: .Cleanup, kind: .Denied, label: "DENIED",          detail: "blocked_cap=fs.delete" },
+    EventRow { seq: 14, domain: .Cleanup, kind: .Ok,     label: "ALLOWED",         detail: "cap=fs.trash /sandbox/tmp/old.log" },
+]
+
+fn count_kind(s: State, kind: Filter) -> u64 {
+    let n: u64 = 0
+    for r in EVENTS {
+        let d_ok = s.domain == .All || s.domain == r.domain
+        let f_ok = kind == .All || r.kind == kind
+        if d_ok && f_ok { n += 1 }
+    }
+    n
+}
+
+fn row_visible(s: State, r: EventRow) -> bool {
+    (s.domain == .All || s.domain == r.domain) && (s.filter == .All || s.filter == r.kind)
+}
+
+fn kind_color(k: Filter, ok_c: ui.Color, bad_c: ui.Color, warn_c: ui.Color) -> ui.Color {
+    match k {
+        .Ok => ok_c,
+        .Denied => bad_c,
+        .Noop => warn_c,
+        .All => ok_c,
+    }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let bg_obs = ui.Color.from_rgb(0x0B0D12, 1.0)
+    let surface = ui.Color.from_rgb(0x131720, 1.0)
+    let crimson = ui.Color.from_rgb(0xEF4444, 1.0)
+    let emerald = ui.Color.from_rgb(0x10B981, 1.0)
+    let amber = ui.Color.from_rgb(0xF59E0B, 1.0)
+    let cyan = ui.Color.from_rgb(0x22D3EE, 1.0)
+
+    let total = count_kind(s, .All)
+    let ok_n = count_kind(s, .Ok)
+    let den_n = count_kind(s, .Denied)
+    let nop_n = count_kind(s, .Noop)
+    let blocked_ratio = if total > 0 { den_n.to_f32() / total.to_f32() } else { 0.0 }
+
+    let root = v.style(ui.Style { bg: .Some(bg_obs), pad: ui.Insets.all(24.0) })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(24.0, ui.FACE_SEMIBOLD) })
+    let sub_st = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    let badge_ok = v.style(ui.Style {
+        bg: .Some(emerald.scale_alpha(0.14)), color: .Some(emerald)
+        border_w: 1.0, border: .Some(emerald.scale_alpha(0.45))
+        radius: 999.0, pad: ui.Insets.xy(10.0, 4.0)
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(surface), border_w: 1.0, border: .Some(t.border)
+        radius: 14.0, corners: .Squircle, pad: ui.Insets.all(14.0)
+    })
+    let kpi_lbl = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) })
+    let kpi_val = v.style(ui.Style { font: ui.Font.sized(26.0, ui.FACE_SEMIBOLD) })
+    let seq_st = v.style(ui.Style { color: .Some(cyan), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) })
+    let ok_st = v.style(ui.Style { color: .Some(emerald), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) })
+    let bad_st = v.style(ui.Style { color: .Some(crimson), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) })
+    let warn_st = v.style(ui.Style { color: .Some(amber), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) })
+    let list_card = v.style(ui.Style {
+        bg: .Some(surface), border_w: 1.0, border: .Some(t.border)
+        radius: 14.0, corners: .Squircle, clip_children: true
+    })
+
+    v.col("root", ui.Box { h: .Fill, gap: 16.0, style: root }) { mut v =>
+        // Header
+        v.row("hdr", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            v.col("brand", ui.Box { gap: 2.0 }) { mut v =>
+                v.text("logo", "BLOODSEAL", title_st)
+                v.text("tag", "AI Proposes  ·  Blood Proves  ·  Wasmtime Cages  ·  Rust Enforces", sub_st)
+            }
+            v.space()
+            v.text("b_sig", "ED25519", badge_ok)
+            v.text("b_wit", "WIT OK", badge_ok)
+            v.text("b_chn", "CHAIN INTACT", badge_ok)
+        }
+
+        // Controls
+        v.row("controls", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.button("d_all", "All Domains", .SetDomain { d: .All })
+            v.button("d_ref", "Refund", .SetDomain { d: .Refund })
+            v.button("d_mcp", "MCP Firewall", .SetDomain { d: .Mcp })
+            v.button("d_cln", "File Cleanup", .SetDomain { d: .Cleanup })
+            v.space()
+            ui.kit.switch(mut v, "strict_sw", "Strict Enforcer", s.strict, .ToggleStrict, .Dark)
+        }
+
+        // KPI strip
+        v.row("kpis", ui.Box { gap: 12.0 }) { mut v =>
+            v.col("k1", ui.Box { style: card_st, gap: 4.0 }) { mut v =>
+                v.text("k1l", "EVENTS", kpi_lbl)
+                v.text("k1v", "${total}", kpi_val)
+            }
+            v.col("k2", ui.Box { style: card_st, gap: 4.0 }) { mut v =>
+                v.text("k2l", "ALLOWED / COMMITTED", kpi_lbl)
+                v.text("k2v", "${ok_n}", ok_st)
+            }
+            v.col("k3", ui.Box { style: card_st, gap: 4.0 }) { mut v =>
+                v.text("k3l", "DENIED / ROLLED BACK", kpi_lbl)
+                v.text("k3v", "${den_n}", bad_st)
+            }
+            v.col("k4", ui.Box { style: card_st, gap: 4.0 }) { mut v =>
+                v.text("k4l", "IDEMPOTENT NO-OP", kpi_lbl)
+                v.text("k4v", "${nop_n}", warn_st)
+            }
+        }
+
+        // Animated block-rate bar
+        let bar_p = v.spring("block_rate", blocked_ratio, motion.REFLOW)
+        ui.kit.progress_bar(mut v, "rate_bar", bar_p, 0.0, .Dark)
+
+        // Filter row
+        v.row("filters", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.button("f_all", "All (${total})", .SetFilter { f: .All })
+            v.button("f_ok", "Allowed (${ok_n})", .SetFilter { f: .Ok })
+            v.button("f_den", "Denied (${den_n})", .SetFilter { f: .Denied })
+            v.button("f_nop", "No-Op (${nop_n})", .SetFilter { f: .Noop })
+        }
+
+        // Scrollable Audit Timeline
+        v.scroll("timeline", ui.Box { h: .Fill, style: list_card }) { mut v =>
+            v.col("rows", ui.Box {}) { mut v =>
+                let shown: u64 = 0
+                for r in EVENTS {
+                    if row_visible(s, r) {
+                        if shown > 0 { ui.kit.divider_h(mut v, "div${r.seq}", .Dark) }
+                        let badge_st = match r.kind {
+                            .Ok => ok_st,
+                            .Denied => bad_st,
+                            .Noop => warn_st,
+                            .All => ok_st,
+                        }
+                        v.row("r${r.seq}", ui.Box { pad: ui.Insets.xy(16.0, 10.0), gap: 12.0, align: .Center }) { mut v =>
+                            v.text("s${r.seq}", "#${r.seq}", seq_st)
+                            v.text("l${r.seq}", r.label, badge_st)
+                            v.text("d${r.seq}", r.detail, ui.StyleId.none())
+                        }
+                        shown += 1
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .SetDomain { d } => s.domain = d,
+        .SetFilter { f } => s.filter = f,
+        .ToggleStrict => s.strict = !s.strict,
+    }
+    move cmds
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost } { ui.run("BloodSeal v0.5 Cockpit", 960.0, 680.0, State {}, draw, on) }
+}

@@ -1,0 +1,12 @@
+/// BloodSeal TUI Cockpit — 100% pure Blood (`pkg/tui`).
+Package {
+    name: "bloodseal_tui"
+    version: "0.5.0"
+    entry: "bloodseal_tui.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+}

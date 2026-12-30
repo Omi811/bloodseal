@@ -11,7 +11,10 @@ A runnable, multi-domain **proof-carrying execution kernel** sitting between *an
 3. **Gate 3a — WIT Component Sandbox (`wasm-guest/` + `contracts/bloodseal.wit`):** Real **WebAssembly Component Model** binaries (`714 B` clean `refund-policy` vs `1,259 B` rogue `rogue-policy`). Enforced statically via **`wasm-tools component targets`** and at runtime by **Wasmtime `52.0.1`**.
 4. **Gate 3b — Rust Vault + Ed25519 + Cedar (`rust-enforcer/`):** Unified `v0.5.0` Rust binary using **RustCrypto Ed25519 asymmetric signing** (`keygen`/`sign`/`execute`/`check-action`), a compact **Cedar policy evaluator** (`forbid` always overrides `permit`), **Rust-invoked Wasmtime checks**, atomic ledger rollback, sandbox path-traversal defense, and SHA-256 hash-chained `audit.jsonl`.
 5. **Memory & Cockpit (`queries/audit.sql`, `dashboard.py`):** **SQLite `audit.db`** with chain-adjacency SQL verification + single-file offline dark-obsidian **`audit_cockpit.html`**.
-6. **Three Real Domains (`--domain all`):**
+6. **Pure Blood UI / UX:**
+   - `blood-ui/` — native GPU desktop cockpit built 100% in Blood (`pkg/ui` + `motion` spring progress bar, squircle cards, `ui.kit.switch`, domain & filter pills, obsidian/crimson/emerald/cyan theme; passes `blood check`).
+   - `blood-tui/` — zero-C terminal cockpit built 100% in Blood (`pkg/tui` + `terminal`, passes `blood check` + pure VM logic test + `tui.TestApp` headless tests).
+7. **Three Real Domains (`--domain all`):**
    - `refund-settlement-v1` — idempotent refunds, duplicate webhooks, over-refund rollback
    - `mcp-firewall-v1` — blocks `shell.exec`, `net.exfil`, and `../` path traversal for AI/MCP tools
    - `file-cleanup-v1` — blocks unconfirmed `fs.trash`, forbidden `fs.delete`, and sandbox escapes

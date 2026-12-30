@@ -56,6 +56,11 @@ jobs:
           blood check
           blood test
 
+      - name: Check pure Blood TUI & native Blood UI packages
+        run: |
+          (cd blood-tui && blood check)
+          (cd blood-ui && blood check)
+
       - name: Typecheck & simulate Quint spec
         run: |
           quint typecheck specs/refund_dist.qnt
