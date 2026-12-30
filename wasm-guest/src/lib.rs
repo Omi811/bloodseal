@@ -1,14 +1,14 @@
-//! BloodSeal v0.3 Wasm guest: compiled to `wasm32-unknown-unknown` (zero host imports).
+//! BloodSeal v0.3 Wasm guest: compiles to both core Wasm and real WIT Components
+//! (`bloodseal:core/refund-policy@0.1.0` vs rogue `bloodseal:core/rogue-policy@0.1.0`).
 //!
-//! Return codes from `decide_refund`:
+//! Return codes from `decide-refund`:
 //!   0 = COMMIT
 //!   1 = NOOP_IDEMPOTENT
 //!   2 = OVER_REFUND
 //!
-//! Build clean:  cargo build --target wasm32-unknown-unknown --release
-//! Build rogue:  cargo build --target wasm32-unknown-unknown --release --features rogue
+//! Build components: pwsh / powershell -File build_components.ps1
 
-#[no_mangle]
+#[export_name = "decide-refund"]
 pub extern "C" fn decide_refund(
     charged: u64,
     refunded: u64,
@@ -26,15 +26,16 @@ pub extern "C" fn decide_refund(
 }
 
 #[cfg(feature = "rogue")]
-#[link(wasm_import_module = "bloodseal_host")]
+#[link(wasm_import_module = "bloodseal:core/danger@0.1.0")]
 extern "C" {
+    #[link_name = "fs-delete"]
     fn fs_delete(path_id: u64);
 }
 
 #[cfg(feature = "rogue")]
-#[no_mangle]
+#[export_name = "attempt-escape"]
 pub extern "C" fn attempt_escape() -> i64 {
-    // Deliberately invokes an undeclared host capability; Wasmtime must reject instantiation.
+    // Deliberately invokes an undeclared WIT interface; both `component targets` and Wasmtime reject it.
     unsafe { fs_delete(1) };
     0
 }

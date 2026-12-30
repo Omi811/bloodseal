@@ -2,13 +2,14 @@
   Gate 1 (proposer.py: Gemini Helium / OpenAI-compat / offline demo)
   -> Gate 2 (finite BFS model verifier + cap/amount policy check)
   -> HMAC-SHA256 signed receipt
-  -> Gate 3a (Wasmtime zero-trust sandbox: clean guest runs, rogue import blocked)
+  -> Gate 3a (WIT Component Model check via wasm-tools + Wasmtime 52 sandbox)
   -> Gate 3b (real compiled rust-enforcer binary)
   -> SQLite audit.db queried with queries/audit.sql
 
 Usage:
   py demo_loop.py                  # auto-uses Gemini Helium if GEMINI_API_KEY is set, else offline demo
   py demo_loop.py --live           # require live LLM endpoint
+  py demo_loop.py --live --inject-bug  # start with buggy draft so LLM self-heals from counterexample
   py demo_loop.py --offline        # force deterministic offline proposer
   py demo_loop.py --out ./run_out  # persist receipt.json, ledger.json, audit.jsonl, audit.db
 """
@@ -31,42 +32,56 @@ import proposer
 
 ROOT = Path(__file__).resolve().parent
 RUST_BIN = ROOT / "rust-enforcer" / "target" / "debug" / ("bloodseal-enforcer.exe" if os.name == "nt" else "bloodseal-enforcer")
-WASM_CLEAN = ROOT / "wasm-guest" / "target" / "refund_guest.wasm"
-WASM_ROGUE = ROOT / "wasm-guest" / "target" / "rogue_guest.wasm"
+WASM_CLEAN = ROOT / "wasm-guest" / "target" / "refund_component.wasm"
+WASM_ROGUE = ROOT / "wasm-guest" / "target" / "rogue_component.wasm"
+WIT_FILE = ROOT / "contracts" / "bloodseal.wit"
 AUDIT_SQL = ROOT / "queries" / "audit.sql"
 
 
-def find_wasmtime() -> str | None:
-    on_path = shutil.which("wasmtime")
+def find_tool(name: str, folder: str) -> str | None:
+    on_path = shutil.which(name)
     if on_path:
         return on_path
-    bundled = ROOT.parent / "toolchains" / "wasmtime"
+    bundled = ROOT.parent / "toolchains" / folder
     if bundled.exists():
-        hit = next(bundled.rglob("wasmtime.exe" if os.name == "nt" else "wasmtime"), None)
+        hit = next(bundled.rglob(f"{name}.exe" if os.name == "nt" else name), None)
         return str(hit) if hit else None
     return None
 
 
 def verify_wasm_sandbox() -> None:
-    wt = find_wasmtime()
-    if not wt or not WASM_CLEAN.exists() or not WASM_ROGUE.exists():
-        print("[Wasmtime Sandbox] skipped (build wasm-guest + install wasmtime to enable)")
+    wt = find_tool("wasmtime", "wasmtime")
+    wtools = find_tool("wasm-tools", "wasm-tools")
+    if not wt or not wtools or not WASM_CLEAN.exists() or not WASM_ROGUE.exists():
+        print("[WIT/Wasmtime Sandbox] skipped (run wasm-guest/build_components.ps1 to enable)")
         return
+
+    # 1. Static WIT world conformance (`bloodseal:core/refund-policy@0.1.0`, zero imports allowed).
+    clean_chk = subprocess.run([wtools, "component", "targets", str(WIT_FILE), "--world", "refund-policy", str(WASM_CLEAN)], capture_output=True, text=True)
+    print(f"[WIT targets] clean vs refund-policy -> rc={clean_chk.returncode} {'OK' if clean_chk.returncode == 0 else clean_chk.stderr.strip()}")
+    assert clean_chk.returncode == 0
+
+    rogue_chk = subprocess.run([wtools, "component", "targets", str(WIT_FILE), "--world", "refund-policy", str(WASM_ROGUE)], capture_output=True, text=True)
+    rogue_reason = (rogue_chk.stderr or rogue_chk.stdout).strip().splitlines()[-1]
+    print(f"[WIT targets] rogue vs refund-policy -> rc={rogue_chk.returncode} {rogue_reason}")
+    assert rogue_chk.returncode != 0 and "bloodseal:core/danger@0.1.0" in (rogue_chk.stderr + rogue_chk.stdout)
+
+    # 2. Runtime Wasmtime Component execution + link-time capability rejection.
     checks = [
-        ("clean commit", ["100", "0", "0", "0", "60"], "0"),
-        ("clean dup noop", ["100", "60", "1", "0", "60"], "1"),
-        ("clean over-refund", ["100", "60", "1", "1", "60"], "2"),
+        ("clean commit", "decide-refund(100, 0, 0, 0, 60)", "0"),
+        ("clean dup noop", "decide-refund(100, 60, 1, 0, 60)", "1"),
+        ("clean over-refund", "decide-refund(100, 60, 1, 1, 60)", "2"),
     ]
-    for label, call_args, want in checks:
-        proc = subprocess.run([wt, "run", "--invoke", "decide_refund", str(WASM_CLEAN), *call_args], capture_output=True, text=True)
+    for label, call_expr, want in checks:
+        proc = subprocess.run([wt, "run", "--invoke", call_expr, str(WASM_CLEAN)], capture_output=True, text=True)
         got = proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else ""
-        print(f"[Wasmtime Sandbox] {label} -> rc={proc.returncode} result={got}")
+        print(f"[Wasmtime Component] {label} -> rc={proc.returncode} result={got}")
         assert proc.returncode == 0 and got == want, f"wasm check {label} failed: rc={proc.returncode} out={proc.stdout} err={proc.stderr}"
 
-    rogue = subprocess.run([wt, "run", "--invoke", "attempt_escape", str(WASM_ROGUE)], capture_output=True, text=True)
-    detail = (rogue.stderr or rogue.stdout).strip().splitlines()[-1]
-    print(f"[Wasmtime Sandbox] rogue fs_delete -> rc={rogue.returncode} {detail}")
-    assert rogue.returncode != 0 and "bloodseal_host::fs_delete" in (rogue.stderr + rogue.stdout)
+    rogue = subprocess.run([wt, "run", "--invoke", "attempt-escape()", str(WASM_ROGUE)], capture_output=True, text=True)
+    detail = (rogue.stderr or rogue.stdout).strip().splitlines()[0]
+    print(f"[Wasmtime Component] rogue attempt-escape() -> rc={rogue.returncode} {detail}")
+    assert rogue.returncode != 0 and "bloodseal:core/danger@0.1.0" in (rogue.stderr + rogue.stdout)
 
 
 def receipt_hmac(hmac_key: str, spec: str, verdict: str, states: int, max_amount: int, caps: list[str]) -> str:
@@ -178,7 +193,7 @@ def load_audit_sqlite(log_path: Path, db_path: Path) -> dict:
         conn.close()
 
 
-def run_loop(out_dir: Path, live: bool | None) -> int:
+def run_loop(out_dir: Path, live: bool | None, inject_bug: bool = False) -> int:
     if not RUST_BIN.exists():
         raise RuntimeError(f"Rust enforcer binary missing at {RUST_BIN}; run `cargo build` inside rust-enforcer/")
 
@@ -200,7 +215,10 @@ def run_loop(out_dir: Path, live: bool | None) -> int:
     winning_proposal = None
     verdict = None
     for attempt in range(1, 4):
-        model_label, prop = proposer.propose(policy, counterexample, attempt, live=live)
+        if inject_bug and attempt == 1:
+            model_label, prop = "injected-bug", proposer.propose_offline(policy, None, 1)
+        else:
+            model_label, prop = proposer.propose(policy, counterexample, attempt, live=live)
         verdict = verify_proposal(policy, prop)
         print(f"[Gate 1+2 | attempt {attempt} | {model_label}] {json.dumps(verdict)}")
         if verdict["verdict"] == "PROVED":
@@ -261,7 +279,7 @@ def run_loop(out_dir: Path, live: bool | None) -> int:
     print(f"[Tamper Test] rc={tcode} {tout}")
     assert tcode != 0
 
-    print("\nBLOODSEAL V0.3 PASSED END-TO-END (PROPOSER -> VERIFIER -> HMAC -> WASMTIME -> RUST BINARY -> SQLITE).")
+    print("\nBLOODSEAL V0.3 PASSED END-TO-END (PROPOSER -> VERIFIER -> HMAC -> WIT/WASMTIME -> RUST BINARY -> SQLITE).")
     return 0
 
 
@@ -270,13 +288,14 @@ def main() -> int:
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--live", action="store_true", help="Require live Gemini/OpenAI-compatible proposer")
     mode.add_argument("--offline", action="store_true", help="Force deterministic offline proposer")
+    ap.add_argument("--inject-bug", action="store_true", help="Seed attempt 1 with a buggy draft so Gate 1 self-heals from the counterexample")
     ap.add_argument("--out", type=Path, help="Persist receipt/ledger/audit files here instead of temp dir")
     args = ap.parse_args()
     live = True if args.live else (False if args.offline else None)
     if args.out:
-        return run_loop(args.out, live)
-    with tempfile.TemporaryDirectory(prefix="bloodseal_v02_") as tmp:
-        return run_loop(Path(tmp), live)
+        return run_loop(args.out, live, inject_bug=args.inject_bug)
+    with tempfile.TemporaryDirectory(prefix="bloodseal_v03_") as tmp:
+        return run_loop(Path(tmp), live, inject_bug=args.inject_bug)
 
 
 if __name__ == "__main__":

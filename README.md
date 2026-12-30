@@ -8,7 +8,7 @@ A minimal, runnable vertical slice of a **proof-carrying execution kernel** sitt
 
 1. **Gate 1 — Proposer (`proposer.py`, `proposer/refund.baml`):** Zero-dep **Gemini Helium (`gemini-helium`)** / OpenAI-compatible client (works with Google AI Studio, LM Studio over Vulkan on AMD RX 580, or Ollama) returning strictly typed JSON proposals.
 2. **Gate 2 — Verifier (`blood-verifier/` + `specs/`):** Real **Blood `v0.0.28`** `verify.Model` finite model checker proving no over-refund or double-refund under duplicate webhooks and ambiguous timeout retries, plus **Quint** distributed spec (`specs/refund_dist.qnt`) and **Lean 4** infinite theorem (`specs/refund_infinite.lean`).
-3. **Gate 3a — Wasm Sandbox (`wasm-guest/` + `contracts/bloodseal.wit`):** Clean `402`-byte `wasm32-unknown-unknown` guest runs with **zero host imports**, while a `539`-byte rogue guest requesting undeclared `bloodseal_host::fs_delete` is **blocked by Wasmtime at instantiation**.
+3. **Gate 3a — WIT Component Sandbox (`wasm-guest/` + `contracts/bloodseal.wit`):** Real **WebAssembly Component Model** binaries (`714 B` clean `refund-policy` vs `1,259 B` rogue `rogue-policy`). Validated statically by **`wasm-tools component targets`** (rejects rogue `bloodseal:core/danger@0.1.0`) *and* enforced at runtime by **Wasmtime `52.0.1`** (`decide-refund(...)` runs cleanly; `attempt-escape()` fails to instantiate).
 4. **Gate 3b — Enforcer (`rust-enforcer/`):** Zero-external-crate **Rust** vault checking RFC 2104 **HMAC-SHA256** receipts in constant time, enforcing capabilities & amount caps, deduplicating idempotency keys, writing state atomically with rollback, and sealing every decision into a SHA-256 hash-chained `audit.jsonl`.
 5. **Memory (`queries/audit.sql`):** Loads and audits every event inside **SQLite `audit.db`** with chain-adjacency SQL checks.
 
@@ -35,23 +35,20 @@ bloodseal/
 
 > If keeping toolchains off `C:`, dot-source `use-toolchains.ps1` first (e.g. `. "..\use-toolchains.ps1"`).
 
-### Build Gate 3a (Wasm guests) & Gate 3b (Rust vault)
+### Build Gate 3a (WIT Wasm components) & Gate 3b (Rust vault)
 ```powershell
 cd rust-enforcer
 cargo test
 cargo build
 cd ..\wasm-guest
-cargo build --target wasm32-unknown-unknown --release
-Copy-Item target\wasm32-unknown-unknown\release\bloodseal_wasm_guest.wasm target\refund_guest.wasm -Force
-cargo build --target wasm32-unknown-unknown --release --features rogue
-Copy-Item target\wasm32-unknown-unknown\release\bloodseal_wasm_guest.wasm target\rogue_guest.wasm -Force
+powershell -NoProfile -ExecutionPolicy Bypass -File .\build_components.ps1
 cd ..
 ```
 
-### Run end-to-end with **Gemini Helium** (live)
+### Run end-to-end with **Gemini Helium** (live self-healing demo)
 ```powershell
 $env:GEMINI_API_KEY = "YOUR_KEY_FROM_AI_STUDIO"
-py demo_loop.py --live --out .\run_out
+py demo_loop.py --live --inject-bug --out .\run_out
 ```
 
 ### Run end-to-end with a **local model (LM Studio / Ollama)**
@@ -92,7 +89,7 @@ Audit log (`audit.jsonl`): each line links `prev_hash` (`0`×64 for line 1) and 
 
 ## Known v0.3 Limits
 
-- **Core Wasm imports vs full WIT Component Model:** `wasm-guest/` currently enforces raw deny-by-default Wasm imports in Wasmtime; wiring full `wasm32-wasip2` Component Model bindings against `contracts/bloodseal.wit` is the next step.
+- **Pure scalar WIT world vs stateful host embedding:** `refund-policy` proves real Component Model conformance & link-time blocking; wiring the stateful `world proposal` (`ledger` + `audit` host imports) inside a Rust `wasmtime` crate host is the next step (v0.4).
 - **Shared-secret HMAC (not asymmetric yet):** Upgrade to Ed25519 signatures for multi-host trust.
 - **Finite model bounds:** `blood-verifier/` checks a bounded 2-key state space; `specs/refund_infinite.lean` covers the unbounded proof (requires Lean 4 installed via `elan-init`).
 - **Pre-alpha Blood:** Keep security/crypto/persistence in Rust while Blood is `0.x`. Blood's 3rd host-effect test requires MSVC Build Tools + Windows SDK + `lld-link.exe` on Windows (or Linux/macOS/WSL2).
