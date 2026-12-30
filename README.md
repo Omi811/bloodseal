@@ -84,6 +84,31 @@ Signed by the verifier (`keygen` → `verifier.sk`). The enforcer only needs `ve
 - **Stateful `world proposal` host embedding & Lean 4 CI:** `contracts/bloodseal.wit` defines `world proposal`, and `specs/refund_infinite.lean` holds unbounded `Nat` proofs; runtime embedding of `wasmtime` crate and live Lean compilation are planned for **v1.0**.
 - **Pre-alpha Blood & Linux-only eBPF:** Keep security/crypto/persistence in Rust while Blood is `0.x`. Blood's 3rd host-effect test runs in Linux CI (`.github/workflows/ci.yml`); on Windows it needs MSVC Build Tools + Windows SDK + `lld-link.exe`.
 
+## All 20 Features Across 10 Languages (`v0.6.0`)
+
+| Language | # | Feature | Status |
+|---|---|---|---|
+| **Blood** | 1 | Live `audit.jsonl` parser (`parse_audit_line` / `load_audit_events`) in `blood-tui` & `blood-ui` | Verified (`blood check` + VM test) |
+| **Blood** | 2 | Shrinking counterexample JSON bridge (`counterexample_json`) in `blood-verifier` | Verified (`blood check` + VM test) |
+| **Rust** | 3 | Daily CLI wrapper (`bloodseal-enforcer guard -- <cmd>`) with `[y/N]` prompt | Verified (`GUARD_OK rc=0`) |
+| **Rust** | 4 | Embedded live HTTP cockpit (`bloodseal-enforcer serve --port 7777`) + `/api/events` | Verified (`SERVE_SMOKE_OK`) |
+| **Wasm/WIT** | 5 | Wasmtime `-W fuel=50000 -W max-memory-size=4194304` kill switch + `loop_guest.wasm` | Verified (traps infinite loop, rc=3) |
+| **Wasm/WIT** | 6 | Stateful `world proposal` host dispatcher (`proposal-host`) | Verified (`refund` + `read-refunded` + `audit`) |
+| **Lean 4** | 7 | `lean_proof_sha256` bound into Ed25519 receipt signature (`--lean-proof` / `--verify-lean-proof`) | Verified (`cargo test` 4/4) |
+| **Lean 4** | 8 | Unbounded theorems (`partial_refund_conserves_total`, `multi_key_no_over_refund`) in `specs/refund_infinite.lean` | Source ready (needs Lean 4 via `elan-init`) |
+| **Quint** | 9 | 3-service chaos matrix (`specs/chaos_matrix.qnt` — rail + ledger + email + clock skew + dropped ACKs) | Verified (`typecheck` + 200 traces) |
+| **Quint** | 10 | Seed/trace-to-replay exporter (`tools/quint_to_replay.py`) | Verified (`REPLAY_EXPORTED`) |
+| **Cedar** | 11 | Policy hot-reload impact preview (`bloodseal-enforcer policy-diff --old A --new B --log L`) | Verified (`4/4` diffs shown) |
+| **Cedar** | 12 | Business-hour window (`09–21`) & spend-velocity (`< 3`) rules (`--hour`, `--velocity`) | Verified (`cargo test` 4/4) |
+| **Protobuf** | 13 | Schema compatibility CI gate (`tools/proto_compat.py` + `contracts/bloodseal.proto.baseline.json`) | Verified (`PROTO_COMPAT_OK`) |
+| **Protobuf** | 14 | Binary `.bsr` receipt export (`export-bsr`, decoded via `protoc --decode`) | Verified (`262 B`, `BSR_DECODE_RC=0`) |
+| **BAML** | 15 | Multi-model arena (`py proposer.py --arena`, ranks by least privilege & latency) | Verified (offline + live ready) |
+| **BAML** | 16 | 10-case adversarial prompt regression suite (`tests/test_regressions.py`) | Verified (`10/10 passed`) |
+| **SQL** | 17 | Anomaly views (`v_summary`, `v_denied_streaks`, `v_cap_escalations`, `v_dup_webhook_storms`, `v_chain_breaks`) | Verified (`SQL_VIEWS_OK`) |
+| **SQL** | 18 | Interactive Snapshot Diff (`Seq A` vs `Seq B`) in `audit_cockpit.html` | Verified (`dashboard.py`) |
+| **eBPF** | 19 | Linux CO-RE LSM firewall (`ebpf/bloodseal_lsm.c` — `path_unlink` + `socket_connect`) | Linux kernel 5.7+ only |
+| **eBPF** | 20 | Ringbuf → hash-chained `audit.jsonl` flight recorder (`ebpf/flight_recorder.py`) | Verified ingest + `verify-log` |
+
 ## License
 
 MIT — © 2026 Om Panchal

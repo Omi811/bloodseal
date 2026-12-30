@@ -178,6 +178,57 @@ pub fn main() -> u8 {
     }
 }
 
+/// Feature #1: Parse one `audit.jsonl` line into an `EventRow` (no external JSON dep).
+fn json_str_field(line: str, key: str) -> Option<str> {
+    let needle = "\"${key}\":\""
+    let start = (line.find(needle) catch { _ => return .None }) + needle.len()
+    let rest = line[start..line.len()]
+    let end = rest.find("\"") catch { _ => return .None }
+    .Some(rest[0..end].clone())
+}
+
+fn json_u64_field(line: str, key: str) -> Option<u64> {
+    let needle = "\"${key}\":"
+    let start = (line.find(needle) catch { _ => return .None }) + needle.len()
+    let rest = line[start..line.len()]
+    let end = rest.find(",") catch { _ => rest.len() }
+    .Some(std.num.parse_u64(rest[0..end].trim()) catch { _ => return .None })
+}
+
+pub fn parse_audit_line(line: str) -> Option<EventRow> {
+    let seq = json_u64_field(line, "seq")?
+    let label = json_str_field(line, "event")?
+    let detail = json_str_field(line, "detail")?
+    let kind: Filter = match label {
+        "COMMITTED" | "ALLOWED" => .Ok,
+        "NOOP_IDEMPOTENT" => .Noop,
+        _ => .Denied,
+    }
+    let domain: Domain = if detail.contains("mcp.") || detail.contains("shell.exec") || detail.contains("net.exfil") || detail.contains("/workspace/") {
+        .Mcp
+    } else if detail.contains("fs.trash") || detail.contains("/sandbox/") || detail.contains("confirmation_required") {
+        .Cleanup
+    } else {
+        .Refund
+    }
+    .Some(EventRow { seq, domain, kind, label, detail })
+}
+
+pub fn load_audit_events(path: str) -> Vec<EventRow> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(path)?
+    let rows: Vec<EventRow> = []
+    for ln in text.lines() {
+        if parse_audit_line(ln) is .Some(row) { rows.push(row) }
+    }
+    rows
+}
+
+test "parse_audit_line decodes live audit.jsonl records" {
+    let ln = "{\"seq\":2,\"event\":\"COMMITTED\",\"detail\":\"refund=60 key=k1 total_refunded=60\",\"prev_hash\":\"0000\",\"hash\":\"abcd\"}"
+    let parsed = parse_audit_line(ln)
+    assert parsed is .Some(EventRow { seq: 2, domain: .Refund, kind: .Ok, .. })
+}
+
 test "pure counts match verified v0.5 audit distribution" {
     let all = State {}
     assert count_visible(all, .All) == 14

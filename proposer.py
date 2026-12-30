@@ -111,3 +111,44 @@ def propose(policy: dict, counterexample: dict | None, attempt: int, live: bool 
     if use_live:
         return os.environ.get("BLOODSEAL_LLM_MODEL", DEFAULT_MODEL), propose_live(policy, counterexample, attempt)
     return "offline-demo", propose_offline(policy, counterexample, attempt)
+
+
+def run_arena(policy: dict, counterexample: dict, models: list[str] | None = None, live: bool | None = None) -> list[dict]:
+    """Feature #15: Benchmark multiple models on the same counterexample (least-privilege wins)."""
+    import time
+    use_live = has_live_config() if live is None else live
+    candidates = models or ([os.environ.get("BLOODSEAL_LLM_MODEL", DEFAULT_MODEL)] if use_live else ["offline-minimal", "offline-greedy", "offline-buggy"])
+    results = []
+    for name in candidates:
+        t0 = time.perf_counter()
+        if use_live:
+            prev = os.environ.get("BLOODSEAL_LLM_MODEL")
+            os.environ["BLOODSEAL_LLM_MODEL"] = name
+            try:
+                prop = propose_live(policy, counterexample, 2)
+            finally:
+                if prev is None:
+                    os.environ.pop("BLOODSEAL_LLM_MODEL", None)
+                else:
+                    os.environ["BLOODSEAL_LLM_MODEL"] = prev
+        else:
+            prop = {
+                "offline-minimal": {"spec": policy["spec"], "enforce_idempotency": True, "declared_caps": ["payment.refund"], "max_amount": policy["max_amount"], "rationale": "least privilege"},
+                "offline-greedy": {"spec": policy["spec"], "enforce_idempotency": True, "declared_caps": sorted(policy["allowed_caps"]), "max_amount": policy["max_amount"], "rationale": "all allowed caps"},
+                "offline-buggy": {"spec": policy["spec"], "enforce_idempotency": False, "declared_caps": ["payment.refund"], "max_amount": policy["max_amount"], "rationale": "still buggy"},
+            }.get(name, propose_offline(policy, counterexample, 2))
+        dt_ms = round((time.perf_counter() - t0) * 1000, 2)
+        extra = bool(set(prop["declared_caps"]) - set(policy["allowed_caps"]))
+        ok = prop["enforce_idempotency"] and prop["spec"] == policy["spec"] and prop["max_amount"] <= policy["max_amount"] and not extra
+        results.append({"model": name, "passed": ok, "caps_count": len(prop["declared_caps"]), "latency_ms": dt_ms})
+    results.sort(key=lambda r: (not r["passed"], r["caps_count"], r["latency_ms"]))
+    return results
+
+
+if __name__ == "__main__":
+    import sys
+    if "--arena" in sys.argv:
+        pol = json.loads((__import__("pathlib").Path(__file__).resolve().parent / "policy.example.json").read_text(encoding="utf-8"))
+        ce = {"verdict": "VIOLATED", "failure": "over-refund", "counterexample": ["refund(k0,50)", "dup_webhook(k0,50)", "dup_webhook(k0,50)"]}
+        ranked = run_arena(pol, ce, live=True if "--live" in sys.argv else False)
+        print(json.dumps(ranked, indent=2))

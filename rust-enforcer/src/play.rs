@@ -177,7 +177,7 @@ fn run_action_chip(s: &mut Session, input: &str) {
             (amt, key)
         };
         let intent = format!("payment.refund amount={amt} key={key}");
-        match enforce_refund(&s.pk, &s.refund_policy, &s.refund_receipt, Some(&s.refund_cedar), wasm, &s.ledger, &s.log, "payment.refund", amt, &key) {
+        match enforce_refund(&s.pk, &s.refund_policy, &s.refund_receipt, Some(&s.refund_cedar), wasm, None, &s.ledger, &s.log, "payment.refund", amt, &key, None, None) {
             Ok("COMMITTED") => {
                 s.allowed += 1;
                 s.last_explain = format!("Ed25519 signature matched trusted pubkey, Cedar permitted payment.refund, Wasmtime returned 0, and ledger committed atomically for key={key}.");
@@ -197,7 +197,7 @@ fn run_action_chip(s: &mut Session, input: &str) {
     } else if trimmed == "2" {
         run_action_chip(s, "refund 60 key k1");
     } else if trimmed == "3" || lower.contains("forge") {
-        match enforce_refund(&s.wrong_pk, &s.refund_policy, &s.refund_receipt, Some(&s.refund_cedar), None, &s.ledger, &s.log, "payment.refund", 10, "k_forge") {
+        match enforce_refund(&s.wrong_pk, &s.refund_policy, &s.refund_receipt, Some(&s.refund_cedar), None, None, &s.ledger, &s.log, "payment.refund", 10, "k_forge", None, None) {
             Err(e) => {
                 s.blocked += 1;
                 s.last_explain = "Verifier's Ed25519 public key did not match the signature on the receipt — forged approvals die at Gate 3 before touching state.".into();

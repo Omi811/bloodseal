@@ -94,6 +94,12 @@ def render_cockpit(run_dir: Path, out_html: Path | None = None) -> Path:
   <input id="q" placeholder="Search detail, event, or hash..." />
   <div id="pills"></div>
 </div>
+<div class="bar" style="background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 12px;">
+  <span class="k">Snapshot Diff:</span>
+  <label class="k">Seq A <input id="seqA" type="number" min="1" max="{max(len(rows),1)}" value="1" style="min-width:68px;width:68px;padding:4px 8px;" /></label>
+  <label class="k">Seq B <input id="seqB" type="number" min="1" max="{max(len(rows),1)}" value="{max(len(rows),1)}" style="min-width:68px;width:68px;padding:4px 8px;" /></label>
+  <span id="diffOut" style="color:var(--cyn);font:12px ui-monospace,monospace;"></span>
+</div>
 <table>
   <thead><tr><th>Seq</th><th>Event</th><th>Detail</th><th>Hash</th></tr></thead>
   <tbody id="tb"></tbody>
@@ -129,8 +135,27 @@ function render() {{
     tb.appendChild(tr);
   }}
 }}
+function renderDiff() {{
+  const a = parseInt(document.getElementById("seqA").value || "1", 10);
+  const b = parseInt(document.getElementById("seqB").value || String(ROWS.length), 10);
+  const lo = Math.min(a, b), hi = Math.max(a, b);
+  const slice = ROWS.filter(r => r.seq >= lo && r.seq <= hi);
+  const denied = slice.filter(r => r.event === "DENIED" || r.event === "ROLLED_BACK").length;
+  const committed = slice.filter(r => r.event === "COMMITTED" || r.event === "ALLOWED").length;
+  let lastRefund = 0;
+  for (const r of ROWS) {{
+    if (r.seq <= hi && r.event === "COMMITTED") {{
+      const m = r.detail.match(/total_refunded=(\\d+)/);
+      if (m) lastRefund = parseInt(m[1], 10);
+    }}
+  }}
+  document.getElementById("diffOut").textContent =
+    `window=#${{lo}}..#${{hi}} (${{slice.length}} events) | ok=${{committed}} blocked=${{denied}} | refunded@B=${{lastRefund}}`;
+}}
 document.getElementById("q").addEventListener("input", render);
-renderPills(); render();
+document.getElementById("seqA").addEventListener("input", renderDiff);
+document.getElementById("seqB").addEventListener("input", renderDiff);
+renderPills(); render(); renderDiff();
 </script>
 </body>
 </html>

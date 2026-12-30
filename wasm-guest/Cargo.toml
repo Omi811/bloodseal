@@ -7,7 +7,9 @@ edition = "2021"
 crate-type = ["cdylib"]
 
 [features]
-# Enables an undeclared `env::fs_delete` import to prove Wasmtime blocks it at link time.
+# Enables an undeclared `bloodseal:core/danger@0.1.0` import to prove Wasmtime blocks it at link time.
 rogue = []
+# Enables an infinite-loop export to prove Wasmtime `-W fuel=50000` kills runaway code.
+spin = []
 
 [dependencies]

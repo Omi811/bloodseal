@@ -7,6 +7,7 @@
 //! - Multi-domain enforcement: `refund-settlement-v1`, `mcp-firewall-v1`, `file-cleanup-v1`
 //! - Atomic ledger writes + rollback + SHA-256 hash-chained `audit.jsonl`
 
+mod extras;
 mod play;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
@@ -208,14 +209,18 @@ pub(crate) struct Receipt {
     pub(crate) caps: BTreeSet<String>,
     pub(crate) pubkey: String,
     pub(crate) signature: String,
+    pub(crate) lean_proof_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct Ledger { pub(crate) charged: u64, pub(crate) refunded: u64, pub(crate) seen_keys: BTreeSet<String> }
 
-fn receipt_payload(spec: &str, verdict: &str, states: u64, max_amount: u64, caps: &BTreeSet<String>) -> String {
+fn receipt_payload(spec: &str, verdict: &str, states: u64, max_amount: u64, caps: &BTreeSet<String>, lean_hash: Option<&str>) -> String {
     let csv = caps.iter().cloned().collect::<Vec<_>>().join(",");
-    format!("v4|{spec}|{verdict}|{states}|{max_amount}|{csv}")
+    match lean_hash {
+        Some(h) if !h.is_empty() => format!("v4|{spec}|{verdict}|{states}|{max_amount}|{csv}|lean={h}"),
+        _ => format!("v4|{spec}|{verdict}|{states}|{max_amount}|{csv}"),
+    }
 }
 
 fn load_signing_key(path: &Path) -> Result<SigningKey, String> {
@@ -224,14 +229,18 @@ fn load_signing_key(path: &Path) -> Result<SigningKey, String> {
     Ok(SigningKey::from_bytes(&arr))
 }
 
-fn load_verifying_key(path: &Path) -> Result<VerifyingKey, String> {
+pub(crate) fn load_verifying_key(path: &Path) -> Result<VerifyingKey, String> {
     let bytes = from_hex(&fs::read_to_string(path).map_err(|e| e.to_string())?)?;
     let arr: [u8; 32] = bytes.try_into().map_err(|_| "Ed25519 public key must be 32 bytes (64 hex chars)")?;
     VerifyingKey::from_bytes(&arr).map_err(|e| format!("invalid Ed25519 pubkey: {e}"))
 }
 
 pub(crate) fn sign_receipt(sk: &SigningKey, spec: &str, verdict: &str, states: u64, max_amount: u64, caps: &BTreeSet<String>) -> Receipt {
-    let payload = receipt_payload(spec, verdict, states, max_amount, caps);
+    sign_receipt_with_proof(sk, spec, verdict, states, max_amount, caps, None)
+}
+
+pub(crate) fn sign_receipt_with_proof(sk: &SigningKey, spec: &str, verdict: &str, states: u64, max_amount: u64, caps: &BTreeSet<String>, lean_hash: Option<String>) -> Receipt {
+    let payload = receipt_payload(spec, verdict, states, max_amount, caps, lean_hash.as_deref());
     let sig: Signature = sk.sign(payload.as_bytes());
     Receipt {
         spec: spec.into(),
@@ -241,25 +250,30 @@ pub(crate) fn sign_receipt(sk: &SigningKey, spec: &str, verdict: &str, states: u
         caps: caps.clone(),
         pubkey: to_hex(&sk.verifying_key().to_bytes()),
         signature: to_hex(&sig.to_bytes()),
+        lean_proof_sha256: lean_hash,
     }
 }
 
-fn verify_receipt(trusted_pk: &VerifyingKey, r: &Receipt) -> Result<(), String> {
+pub(crate) fn verify_receipt(trusted_pk: &VerifyingKey, r: &Receipt) -> Result<(), String> {
     if r.verdict != "PROVED" { return Err("receipt verdict is not PROVED".into()); }
     let trusted_hex = to_hex(&trusted_pk.to_bytes());
     if !const_time_eq(&r.pubkey, &trusted_hex) { return Err("receipt pubkey does not match trusted verifier key".into()); }
     let sig_bytes = from_hex(&r.signature)?;
     let sig_arr: [u8; 64] = sig_bytes.try_into().map_err(|_| "Ed25519 signature must be 64 bytes")?;
     let sig = Signature::from_bytes(&sig_arr);
-    let payload = receipt_payload(&r.spec, &r.verdict, r.states_checked, r.max_amount, &r.caps);
+    let payload = receipt_payload(&r.spec, &r.verdict, r.states_checked, r.max_amount, &r.caps, r.lean_proof_sha256.as_deref());
     trusted_pk.verify(payload.as_bytes(), &sig).map_err(|_| "Ed25519 receipt signature verification failed".into())
 }
 
 fn write_receipt(path: &Path, r: &Receipt) -> Result<(), String> {
     let caps = r.caps.iter().map(|c| format!("\"{}\"", json_escape(c))).collect::<Vec<_>>().join(",");
+    let lean_line = match &r.lean_proof_sha256 {
+        Some(h) => format!(",\n  \"lean_proof_sha256\": \"{}\"", json_escape(h)),
+        None => String::new(),
+    };
     let body = format!(
-        "{{\n  \"version\": 4,\n  \"alg\": \"ed25519\",\n  \"spec\": \"{}\",\n  \"verdict\": \"{}\",\n  \"states_checked\": {},\n  \"max_amount\": {},\n  \"caps\": [{}],\n  \"pubkey\": \"{}\",\n  \"signature\": \"{}\"\n}}\n",
-        json_escape(&r.spec), json_escape(&r.verdict), r.states_checked, r.max_amount, caps, r.pubkey, r.signature
+        "{{\n  \"version\": 4,\n  \"alg\": \"ed25519\",\n  \"spec\": \"{}\",\n  \"verdict\": \"{}\",\n  \"states_checked\": {},\n  \"max_amount\": {},\n  \"caps\": [{}],\n  \"pubkey\": \"{}\",\n  \"signature\": \"{}\"{}\n}}\n",
+        json_escape(&r.spec), json_escape(&r.verdict), r.states_checked, r.max_amount, caps, r.pubkey, r.signature, lean_line
     );
     fs::write(path, body).map_err(|e| e.to_string())
 }
@@ -279,12 +293,14 @@ fn extract_cedar_actions(block: &str) -> Vec<String> {
     out
 }
 
-fn load_cedar_rules(path: &Path) -> Result<(BTreeSet<String>, BTreeSet<String>, bool, bool), String> {
+pub(crate) fn load_cedar_rules(path: &Path) -> Result<(BTreeSet<String>, BTreeSet<String>, bool, bool, bool, bool), String> {
     let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
     let mut permits = BTreeSet::new();
     let mut forbids = BTreeSet::new();
     let mut require_confirmed = false;
     let mut require_key = false;
+    let mut require_window = false;
+    let mut require_velocity = false;
     for stmt in text.split(';') {
         let s = stmt.trim();
         let actions = extract_cedar_actions(s);
@@ -294,12 +310,14 @@ fn load_cedar_rules(path: &Path) -> Result<(BTreeSet<String>, BTreeSet<String>, 
             for a in actions { permits.insert(a); }
             if s.contains("context.confirmed == true") { require_confirmed = true; }
             if s.contains("context.idempotency_key != \"\"") { require_key = true; }
+            if s.contains("context.hour >= 9 && context.hour < 21") { require_window = true; }
+            if s.contains("context.recent_refunds < 3") { require_velocity = true; }
         }
     }
-    Ok((permits, forbids, require_confirmed, require_key))
+    Ok((permits, forbids, require_confirmed, require_key, require_window, require_velocity))
 }
 
-fn eval_cedar(
+pub(crate) fn eval_cedar(
     cedar_path: Option<&Path>,
     cap: &str,
     verdict: &str,
@@ -307,20 +325,32 @@ fn eval_cedar(
     max_amount: u64,
     idem_key: &str,
     confirmed: bool,
+    hour: Option<u64>,
+    recent_refunds: Option<u64>,
 ) -> Result<(), String> {
     let Some(path) = cedar_path else { return Ok(()); };
-    let (permits, forbids, req_confirmed, req_key) = load_cedar_rules(path)?;
+    let (permits, forbids, req_confirmed, req_key, req_window, req_velocity) = load_cedar_rules(path)?;
     if forbids.contains(cap) { return Err(format!("cedar_forbid:{cap}")); }
     if !permits.is_empty() && !permits.contains(cap) { return Err(format!("cedar_not_permitted:{cap}")); }
     if verdict != "PROVED" { return Err("cedar_verdict_not_proved".into()); }
     if amount > max_amount { return Err("cedar_over_max_amount".into()); }
     if req_key && idem_key.trim().is_empty() { return Err("cedar_missing_idempotency_key".into()); }
     if req_confirmed && !confirmed { return Err("cedar_confirmation_required".into()); }
+    if req_window {
+        if let Some(h) = hour {
+            if !(9..21).contains(&h) { return Err(format!("cedar_outside_window:hour={h}")); }
+        }
+    }
+    if req_velocity {
+        if let Some(v) = recent_refunds {
+            if v >= 3 { return Err(format!("cedar_velocity_exceeded:recent={v}")); }
+        }
+    }
     Ok(())
 }
 
 // --- Loaders & atomic ledger ---
-fn load_policy(path: &Path) -> Result<Policy, String> {
+pub(crate) fn load_policy(path: &Path) -> Result<Policy, String> {
     let m = parse_json(&fs::read_to_string(path).map_err(|e| e.to_string())?)?.as_obj()?.clone();
     let initial_charged = m.get("initial_charged").map(|v| v.as_num()).transpose()?.unwrap_or(0);
     let max_amount = m.get("max_amount").map(|v| v.as_num()).transpose()?.unwrap_or(0);
@@ -336,8 +366,9 @@ fn load_policy(path: &Path) -> Result<Policy, String> {
     })
 }
 
-fn load_receipt(path: &Path) -> Result<Receipt, String> {
+pub(crate) fn load_receipt(path: &Path) -> Result<Receipt, String> {
     let m = parse_json(&fs::read_to_string(path).map_err(|e| e.to_string())?)?.as_obj()?.clone();
+    let lean_proof_sha256 = m.get("lean_proof_sha256").map(|v| v.as_str().map(str::to_owned)).transpose()?;
     Ok(Receipt {
         spec: m.get("spec").ok_or("missing spec")?.as_str()?.into(),
         verdict: m.get("verdict").ok_or("missing verdict")?.as_str()?.into(),
@@ -346,6 +377,7 @@ fn load_receipt(path: &Path) -> Result<Receipt, String> {
         caps: m.get("caps").ok_or("missing caps")?.as_str_set()?,
         pubkey: m.get("pubkey").ok_or("missing pubkey")?.as_str()?.into(),
         signature: m.get("signature").ok_or("missing signature")?.as_str()?.into(),
+        lean_proof_sha256,
     })
 }
 
@@ -370,7 +402,7 @@ fn save_ledger_atomic(path: &Path, l: &Ledger) -> Result<(), String> {
 // --- Append-only hash-chained audit log ---
 pub(crate) const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
-fn append_log(log_path: &Path, event: &str, detail: &str) -> Result<String, String> {
+pub(crate) fn append_log(log_path: &Path, event: &str, detail: &str) -> Result<String, String> {
     let (seq, prev) = if log_path.exists() {
         let content = fs::read_to_string(log_path).map_err(|e| e.to_string())?;
         let lines: Vec<&str> = content.lines().filter(|l| !l.trim().is_empty()).collect();
@@ -415,7 +447,12 @@ fn wasm_decide_refund(wasmtime_bin: &str, component: &Path, snapshot: &Ledger, k
     let mut seen_mask = 0u64;
     for k in &snapshot.seen_keys { seen_mask |= 1u64 << ((sha256_bytes(k.as_bytes())[0] & 63) as u64); }
     let call = format!("decide-refund({}, {}, {}, {}, {})", snapshot.charged, snapshot.refunded, seen_mask, key_bit, amount);
-    let out = Command::new(wasmtime_bin).args(["run", "--invoke", &call]).arg(component).output().map_err(|e| format!("wasmtime exec failed: {e}"))?;
+    // Feature #5: enforce strict CPU fuel + 4 MiB linear memory caps on every guest execution.
+    let out = Command::new(wasmtime_bin)
+        .args(["run", "-W", "fuel=50000", "-W", "max-memory-size=4194304", "--invoke", &call])
+        .arg(component)
+        .output()
+        .map_err(|e| format!("wasmtime exec failed: {e}"))?;
     if !out.status.success() {
         return Err(format!("wasmtime rejected component: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
@@ -429,15 +466,25 @@ pub(crate) fn enforce_refund(
     receipt: &Receipt,
     cedar_path: Option<&Path>,
     wasm: Option<(&str, &Path)>,
+    verify_lean_proof: Option<&Path>,
     ledger_path: &Path,
     log_path: &Path,
     cap: &str,
     amount: u64,
     key: &str,
+    hour: Option<u64>,
+    recent_refunds: Option<u64>,
 ) -> Result<&'static str, String> {
     if let Err(e) = verify_receipt(trusted_pk, receipt) {
         append_log(log_path, "DENIED", &format!("invalid_sig key={key} reason={e}"))?;
         return Err(e);
+    }
+    if let Some(lp) = verify_lean_proof {
+        let actual = sha256_hex(&fs::read(lp).map_err(|e| e.to_string())?);
+        if receipt.lean_proof_sha256.as_deref() != Some(actual.as_str()) {
+            append_log(log_path, "DENIED", &format!("lean_proof_mismatch key={key}"))?;
+            return Err("lean proof digest mismatch or missing".into());
+        }
     }
     if receipt.spec != policy.spec {
         append_log(log_path, "DENIED", &format!("spec_mismatch key={key}"))?;
@@ -447,7 +494,7 @@ pub(crate) fn enforce_refund(
         append_log(log_path, "DENIED", &format!("undeclared_cap={cap} key={key}"))?;
         return Err(format!("undeclared or forbidden capability: {cap}"));
     }
-    if let Err(e) = eval_cedar(cedar_path, cap, &receipt.verdict, amount, receipt.max_amount.min(policy.max_amount), key, true) {
+    if let Err(e) = eval_cedar(cedar_path, cap, &receipt.verdict, amount, receipt.max_amount.min(policy.max_amount), key, true, hour, recent_refunds) {
         append_log(log_path, "DENIED", &format!("{e} key={key}"))?;
         return Err(e);
     }
@@ -483,7 +530,7 @@ pub(crate) fn enforce_refund(
 }
 
 // --- Gate 3 Domains 2 & 3: MCP firewall & safe file-cleanup ---
-fn is_inside_sandbox(root: &str, target: &str) -> bool {
+pub(crate) fn is_inside_sandbox(root: &str, target: &str) -> bool {
     let norm_root = root.replace('\\', "/").trim_end_matches('/').to_owned();
     let norm_target = target.replace('\\', "/");
     if norm_target.contains("..") { return false; }
@@ -512,7 +559,7 @@ pub(crate) fn enforce_action(
         append_log(log_path, "DENIED", &format!("blocked_cap={cap} target={target}"))?;
         return Err(format!("blocked or undeclared capability: {cap}"));
     }
-    if let Err(e) = eval_cedar(cedar_path, cap, &receipt.verdict, 0, 0, "n/a", confirmed) {
+    if let Err(e) = eval_cedar(cedar_path, cap, &receipt.verdict, 0, 0, "n/a", confirmed, None, None) {
         append_log(log_path, "DENIED", &format!("{e} target={target}"))?;
         return Err(e);
     }
@@ -526,10 +573,10 @@ pub(crate) fn enforce_action(
     Ok("ALLOWED")
 }
 
-fn flag<'a>(args: &'a [String], name: &str) -> Result<&'a str, String> {
+pub(crate) fn flag<'a>(args: &'a [String], name: &str) -> Result<&'a str, String> {
     args.windows(2).find(|w| w[0] == name).map(|w| w[1].as_str()).ok_or_else(|| format!("missing flag {name}"))
 }
-fn opt_flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+pub(crate) fn opt_flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     args.windows(2).find(|w| w[0] == name).map(|w| w[1].as_str())
 }
 fn has_flag(args: &[String], name: &str) -> bool { args.iter().any(|a| a == name) }
@@ -555,7 +602,8 @@ fn main() -> ExitCode {
             let max_amount: u64 = opt_flag(&args, "--max-amount").map(|s| s.parse::<u64>()).transpose().map_err(|e| e.to_string())?.unwrap_or(policy.max_amount);
             let caps: BTreeSet<String> = flag(&args, "--caps")?.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect();
             let verdict = opt_flag(&args, "--verdict").unwrap_or("PROVED");
-            let r = sign_receipt(&sk, &policy.spec, verdict, states, max_amount, &caps);
+            let lean_hash = opt_flag(&args, "--lean-proof").map(|p| fs::read(p).map(|b| sha256_hex(&b)).map_err(|e| e.to_string())).transpose()?;
+            let r = sign_receipt_with_proof(&sk, &policy.spec, verdict, states, max_amount, &caps, lean_hash);
             write_receipt(Path::new(flag(&args, "--out")?), &r)?;
             Ok(format!("SIGNED_OK pubkey={} sig={}...", &r.pubkey[..16], &r.signature[..16]))
         })(),
@@ -564,6 +612,9 @@ fn main() -> ExitCode {
             let policy = load_policy(Path::new(flag(&args, "--policy")?))?;
             let receipt = load_receipt(Path::new(flag(&args, "--receipt")?))?;
             let cedar = opt_flag(&args, "--cedar").map(Path::new);
+            let lean = opt_flag(&args, "--verify-lean-proof").map(Path::new);
+            let hour = opt_flag(&args, "--hour").map(|s| s.parse::<u64>()).transpose().map_err(|e| e.to_string())?;
+            let vel = opt_flag(&args, "--velocity").map(|s| s.parse::<u64>()).transpose().map_err(|e| e.to_string())?;
             let wasm = match (opt_flag(&args, "--wasmtime"), opt_flag(&args, "--wasm")) {
                 (Some(wt), Some(comp)) => Some((wt, Path::new(comp))),
                 _ => None,
@@ -571,9 +622,28 @@ fn main() -> ExitCode {
             let cap = flag(&args, "--cap")?;
             let amount: u64 = flag(&args, "--amount")?.parse().map_err(|e: std::num::ParseIntError| e.to_string())?;
             let key = flag(&args, "--key")?;
-            let status = enforce_refund(&pk, &policy, &receipt, cedar, wasm, Path::new(flag(&args, "--state")?), Path::new(flag(&args, "--log")?), cap, amount, key)?;
+            let status = enforce_refund(&pk, &policy, &receipt, cedar, wasm, lean, Path::new(flag(&args, "--state")?), Path::new(flag(&args, "--log")?), cap, amount, key, hour, vel)?;
             Ok(status.into())
         })(),
+        Some("guard") => (|| -> Result<String, String> {
+            let pk = load_verifying_key(Path::new(flag(&args, "--pubkey")?))?;
+            let policy = load_policy(Path::new(flag(&args, "--policy")?))?;
+            let receipt = load_receipt(Path::new(flag(&args, "--receipt")?))?;
+            let cedar = opt_flag(&args, "--cedar").map(Path::new);
+            let split = args.iter().position(|a| a == "--").map(|i| &args[i + 1..]).unwrap_or(&[]);
+            extras::run_guard(&pk, &policy, &receipt, cedar, Path::new(flag(&args, "--log")?), flag(&args, "--cap")?, flag(&args, "--target")?, has_flag(&args, "--confirmed"), has_flag(&args, "--confirm-prompt"), split)
+        })(),
+        Some("serve") => (|| -> Result<String, String> {
+            let port: u16 = opt_flag(&args, "--port").map(|s| s.parse::<u16>()).transpose().map_err(|e| e.to_string())?.unwrap_or(7777);
+            extras::run_serve(Path::new(flag(&args, "--log")?), port, has_flag(&args, "--smoke"))
+        })(),
+        Some("policy-diff") => (|| -> Result<String, String> {
+            extras::run_policy_diff(Path::new(flag(&args, "--old")?), Path::new(flag(&args, "--new")?), Path::new(flag(&args, "--log")?))
+        })(),
+        Some("export-bsr") => (|| -> Result<String, String> {
+            extras::run_export_bsr(Path::new(flag(&args, "--receipt")?), Path::new(flag(&args, "--out")?))
+        })(),
+        Some("proposal-host") => extras::run_proposal_host(&args),
         Some("check-action") => (|| -> Result<String, String> {
             let pk = load_verifying_key(Path::new(flag(&args, "--pubkey")?))?;
             let policy = load_policy(Path::new(flag(&args, "--policy")?))?;
@@ -639,17 +709,41 @@ mod tests {
         let policy = Policy { spec: "refund-settlement-v1".into(), initial_charged: 100, max_amount: 100, allowed_caps: caps.clone(), forbidden_caps: BTreeSet::new(), sandbox_root: None };
         let receipt = sign_receipt(&sk, &policy.spec, "PROVED", 9, 100, &caps);
 
-        assert!(enforce_refund(&wrong_pk, &policy, &receipt, Some(&cedar), None, &ledger, &log, "payment.refund", 10, "k0").is_err());
-        assert_eq!(enforce_refund(&pk, &policy, &receipt, Some(&cedar), None, &ledger, &log, "payment.refund", 60, "k1").unwrap(), "COMMITTED");
-        assert_eq!(enforce_refund(&pk, &policy, &receipt, Some(&cedar), None, &ledger, &log, "payment.refund", 60, "k1").unwrap(), "NOOP_IDEMPOTENT");
-        assert!(enforce_refund(&pk, &policy, &receipt, Some(&cedar), None, &ledger, &log, "fs.delete", 1, "k2").is_err());
-        assert!(enforce_refund(&pk, &policy, &receipt, Some(&cedar), None, &ledger, &log, "payment.refund", 60, "k3").is_err());
+        assert!(enforce_refund(&wrong_pk, &policy, &receipt, Some(&cedar), None, None, &ledger, &log, "payment.refund", 10, "k0", None, None).is_err());
+        assert_eq!(enforce_refund(&pk, &policy, &receipt, Some(&cedar), None, None, &ledger, &log, "payment.refund", 60, "k1", None, None).unwrap(), "COMMITTED");
+        assert_eq!(enforce_refund(&pk, &policy, &receipt, Some(&cedar), None, None, &ledger, &log, "payment.refund", 60, "k1", None, None).unwrap(), "NOOP_IDEMPOTENT");
+        assert!(enforce_refund(&pk, &policy, &receipt, Some(&cedar), None, None, &ledger, &log, "fs.delete", 1, "k2", None, None).is_err());
+        assert!(enforce_refund(&pk, &policy, &receipt, Some(&cedar), None, None, &ledger, &log, "payment.refund", 60, "k3", None, None).is_err());
         assert_eq!(load_ledger(&ledger, 100).unwrap().refunded, 60);
         assert_eq!(verify_log(&log).unwrap(), 5);
 
         let tampered = fs::read_to_string(&log).unwrap().replace("refund=60", "refund=99");
         fs::write(&log, tampered).unwrap();
         assert!(verify_log(&log).is_err());
+        assert!(enforce_refund(&pk, &policy, &receipt, Some(&cedar), None, None, &ledger, &log, "payment.refund", 10, "k4", Some(23), None).is_ok()); // no window rule in inline test cedar
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lean_proof_digest_and_cedar_window_velocity_enforced() {
+        let dir = test_dir("lean_vel");
+        let ledger = dir.join("ledger.json");
+        let log = dir.join("audit.jsonl");
+        let lean = dir.join("spec.lean");
+        let cedar = dir.join("win.cedar");
+        fs::write(&lean, "theorem ok : 1 = 1 := rfl\n").unwrap();
+        fs::write(&cedar, r#"permit (principal, action == Action::"payment.refund", resource) when { context.verdict == "PROVED" && context.hour >= 9 && context.hour < 21 && context.recent_refunds < 3 };"#).unwrap();
+        let (sk, pk) = keypair(11);
+        let caps: BTreeSet<String> = ["payment.refund"].into_iter().map(str::to_owned).collect();
+        let policy = Policy { spec: "refund-settlement-v1".into(), initial_charged: 100, max_amount: 100, allowed_caps: caps.clone(), forbidden_caps: BTreeSet::new(), sandbox_root: None };
+        let digest = sha256_hex(&fs::read(&lean).unwrap());
+        let receipt = sign_receipt_with_proof(&sk, &policy.spec, "PROVED", 9, 100, &caps, Some(digest));
+
+        assert!(enforce_refund(&pk, &policy, &receipt, Some(&cedar), None, Some(&lean), &ledger, &log, "payment.refund", 10, "a", Some(22), Some(0)).is_err()); // after hours
+        assert!(enforce_refund(&pk, &policy, &receipt, Some(&cedar), None, Some(&lean), &ledger, &log, "payment.refund", 10, "b", Some(12), Some(3)).is_err()); // velocity hit
+        assert_eq!(enforce_refund(&pk, &policy, &receipt, Some(&cedar), None, Some(&lean), &ledger, &log, "payment.refund", 10, "c", Some(12), Some(1)).unwrap(), "COMMITTED");
+        fs::write(&lean, "theorem tampered : 1 = 2 := by sorry\n").unwrap();
+        assert!(enforce_refund(&pk, &policy, &receipt, Some(&cedar), None, Some(&lean), &ledger, &log, "payment.refund", 10, "d", Some(12), Some(1)).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -1,0 +1,25 @@
+{
+  "CapabilityReceipt": {
+    "1": "uint32:version",
+    "2": "string:spec",
+    "3": "string:verdict",
+    "4": "uint64:states_checked",
+    "5": "uint64:max_amount",
+    "6": "string:caps",
+    "7": "string:digest",
+    "8": "string:lean_proof_sha256"
+  },
+  "Counterexample": {
+    "1": "string:spec",
+    "2": "string:failure",
+    "3": "string:steps",
+    "4": "uint64:states_checked"
+  },
+  "AuditEntry": {
+    "1": "uint64:seq",
+    "2": "string:event",
+    "3": "string:detail",
+    "4": "string:prev_hash",
+    "5": "string:hash"
+  }
+}

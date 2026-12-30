@@ -136,6 +136,27 @@ pub fn receipt_json(spec: str, verdict: str, states: u64, max_amount: u64, diges
     "{\"version\":1,\"spec\":\"${spec}\",\"verdict\":\"${verdict}\",\"states_checked\":${states},\"max_amount\":${max_amount},\"caps\":[\"ledger.read\",\"payment.refund\"],\"digest\":\"${digest}\"}"
 }
 
+/// Feature #2: Emit a machine-readable counterexample JSON bridge for Gate 1 (`proposer.py`).
+pub fn counterexample_json(spec: str, failure: str, states: u64, steps: Vec<str>) -> str {
+    let quoted: Vec<str> = []
+    for st in steps { quoted.push("\"${st}\"") }
+    let body = std.text.join(quoted, ",")
+    "{\"verdict\":\"VIOLATED\",\"spec\":\"${spec}\",\"failure\":\"${failure}\",\"states_checked\":${states},\"counterexample\":[${body}]}"
+}
+
+pub fn export_counterexample(path: str, spec: str, failure: str, states: u64, steps: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let json = counterexample_json(spec, failure, states, steps)
+    std.sys.Fs.write(path, std.bytes.of_str(json))?
+}
+
+test "counterexample json bridge matches proposer schema" {
+    let steps: Vec<str> = ["refund(k0,50)", "dup_webhook(k0,50)", "dup_webhook(k0,50)"]
+    let out = counterexample_json("refund-settlement-v1", "over-refund", 16u64, steps)
+    assert out.contains("\"verdict\":\"VIOLATED\"")
+    assert out.contains("\"failure\":\"over-refund\"")
+    assert out.contains("\"dup_webhook(k0,50)\"")
+}
+
 pub fn emit_receipt(path: str, states: u64, max_amount: u64, digest: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let body = receipt_json("refund-settlement-v1", "PROVED", states, max_amount, digest)
     std.sys.Fs.write(path, std.bytes.of_str(body))?

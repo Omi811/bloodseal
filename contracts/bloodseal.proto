@@ -10,7 +10,8 @@ message CapabilityReceipt {
   uint64 states_checked = 4;
   uint64 max_amount = 5;
   repeated string caps = 6;
-  string digest = 7; // hex SHA-256 (upgrade to Ed25519 signature in v0.2)
+  string digest = 7; // hex SHA-256 or Ed25519 signature
+  string lean_proof_sha256 = 8; // Feature #7: optional SHA-256 binding to specs/refund_infinite.lean
 }
 
 message Counterexample {

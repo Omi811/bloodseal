@@ -1,6 +1,6 @@
 // Gate 2 policy layer (Cedar): readable, analyzable authorization rules.
 
-// Allow refunds only when the receipt is PROVED, within amount cap, and key is present.
+// Allow refunds only when proved, within cap, key present, business window (09-21), and velocity < 3.
 permit (
   principal == Agent::"proposer",
   action == Action::"payment.refund",
@@ -9,7 +9,9 @@ permit (
 when {
   context.verdict == "PROVED" &&
   context.amount <= resource.max_amount &&
-  context.idempotency_key != ""
+  context.idempotency_key != "" &&
+  context.hour >= 9 && context.hour < 21 &&
+  context.recent_refunds < 3
 };
 
 // Always permit read-only ledger inspection under a valid receipt.

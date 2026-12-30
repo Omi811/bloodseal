@@ -62,10 +62,16 @@ jobs:
           (cd blood-tui && blood check)
           (cd blood-ui && blood check)
 
-      - name: Typecheck & simulate Quint spec
+      - name: Typecheck & simulate Quint specs
         run: |
           quint typecheck specs/refund_dist.qnt
           quint run --backend=typescript --invariant=neverOverRefunded --max-steps=12 --max-samples=200 specs/refund_dist.qnt
+          quint typecheck specs/chaos_matrix.qnt
+          quint run --backend=typescript --invariant=neverOverRefunded --max-steps=12 --max-samples=200 specs/chaos_matrix.qnt
 
-      - name: Run full v0.5 multi-domain suite
-        run: python3 demo_loop.py --offline --inject-bug --domain all
+      - name: Protobuf compat, prompt regressions & full multi-domain suite
+        run: |
+          python3 tools/proto_compat.py
+          python3 tests/test_regressions.py
+          python3 proposer.py --arena
+          python3 demo_loop.py --offline --inject-bug --domain all

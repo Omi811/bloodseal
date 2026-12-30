@@ -39,3 +39,14 @@ pub extern "C" fn attempt_escape() -> i64 {
     unsafe { fs_delete(1) };
     0
 }
+
+#[cfg(feature = "spin")]
+#[export_name = "spin-forever"]
+pub extern "C" fn spin_forever() -> i64 {
+    // Feature #5: runaway loop killed cleanly by Wasmtime `-W fuel=50000`.
+    let mut x: u64 = 0;
+    loop {
+        x = x.wrapping_add(1);
+        core::hint::black_box(x);
+    }
+}
