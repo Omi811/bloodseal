@@ -19,6 +19,7 @@ audit.db
 .env.*
 *.key
 *.pem
+*.sk
 
 # Local Blood store/cache
 .blood/

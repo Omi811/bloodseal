@@ -1,0 +1,6 @@
+{
+  "spec": "file-cleanup-v1",
+  "allowed_caps": ["fs.scan", "fs.trash"],
+  "forbidden_caps": ["shell.exec", "fs.delete"],
+  "sandbox_root": "/sandbox/tmp"
+}

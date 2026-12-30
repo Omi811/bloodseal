@@ -1,0 +1,6 @@
+{
+  "spec": "mcp-firewall-v1",
+  "allowed_caps": ["mcp.search", "fs.read"],
+  "forbidden_caps": ["shell.exec", "net.exfil", "fs.delete"],
+  "sandbox_root": "/workspace/safe"
+}

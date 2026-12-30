@@ -1,0 +1,65 @@
+name: BloodSeal CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust + Wasm targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown,wasm32-wasip2
+
+      - name: Install wasm-tools & wasmtime
+        run: |
+          curl -sSL https://github.com/bytecodealliance/wasm-tools/releases/download/v1.264.0/wasm-tools-1.264.0-x86_64-linux.tar.gz | tar -xz -C /usr/local/bin --strip-components=1 --wildcards '*/wasm-tools'
+          curl -sSL https://github.com/bytecodealliance/wasmtime/releases/download/v52.0.1/wasmtime-v52.0.1-x86_64-linux.tar.xz | tar -xJ -C /usr/local/bin --strip-components=1 --wildcards '*/wasmtime'
+
+      - name: Install Blood v0.0.28
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Install Node + Quint
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm install -g @informalsystems/quint
+
+      - name: Build & test Rust enforcer (Ed25519 + Cedar + rollback + audit log)
+        working-directory: rust-enforcer
+        run: |
+          cargo test
+          cargo build
+
+      - name: Build & validate WIT WebAssembly components
+        working-directory: wasm-guest
+        run: |
+          cargo build --target wasm32-unknown-unknown --release
+          cp target/wasm32-unknown-unknown/release/bloodseal_wasm_guest.wasm target/refund_guest.wasm
+          wasm-tools component embed ../contracts/bloodseal.wit --world refund-policy target/refund_guest.wasm -o target/refund_embedded.wasm
+          wasm-tools component new target/refund_embedded.wasm -o target/refund_component.wasm
+          cargo build --target wasm32-unknown-unknown --release --features rogue
+          cp target/wasm32-unknown-unknown/release/bloodseal_wasm_guest.wasm target/rogue_guest.wasm
+          wasm-tools component embed ../contracts/bloodseal.wit --world rogue-policy target/rogue_guest.wasm -o target/rogue_embedded.wasm
+          wasm-tools component new target/rogue_embedded.wasm -o target/rogue_component.wasm
+
+      - name: Verify Blood model checker (check + full native tests)
+        working-directory: blood-verifier
+        run: |
+          blood check
+          blood test
+
+      - name: Typecheck & simulate Quint spec
+        run: |
+          quint typecheck specs/refund_dist.qnt
+          quint run --invariant=neverOverRefunded --max-steps=12 --max-samples=200 specs/refund_dist.qnt
+
+      - name: Run full v0.5 multi-domain suite
+        run: python3 demo_loop.py --offline --inject-bug --domain all
