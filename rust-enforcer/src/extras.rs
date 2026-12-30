@@ -6,49 +6,11 @@
 //!   - Feature #14: `export-bsr` real Protobuf binary CapabilityReceipt encoder
 
 use ed25519_dalek::VerifyingKey;
-use std::io::{self, Read, Write};
-use std::net::TcpListener;
+use std::io::{self, Write};
 use std::path::Path;
 use std::process::Command;
 
 use crate::{append_log, eval_cedar, enforce_refund, load_cedar_rules, load_policy, load_receipt, load_verifying_key, parse_json, verify_receipt, Policy, Receipt};
-
-const LIVE_COCKPIT_HTML: &str = r#"<!doctype html>
-<html lang="en"><head><meta charset="utf-8"/><title>BloodSeal Live</title>
-<style>
-  body{margin:0;padding:24px;font:14px ui-sans-serif,system-ui,sans-serif;background:#0b0d12;color:#edf2f7}
-  h1{margin:0 0 6px;font-size:20px;letter-spacing:.08em}
-  .sub{color:#8b95a7;font-size:12px;margin-bottom:18px}
-  table{width:100%;border-collapse:collapse;background:#131720;border-radius:10px;overflow:hidden}
-  th,td{padding:9px 12px;border-bottom:1px solid #252c3b;text-align:left}
-  th{font-size:11px;color:#8b95a7;text-transform:uppercase}
-  .COMMITTED,.ALLOWED{color:#10b981;font-weight:700}
-  .DENIED,.ROLLED_BACK{color:#ef4444;font-weight:700}
-  .NOOP_IDEMPOTENT{color:#f59e0b;font-weight:700}
-  code{color:#22d3ee;font-size:12px}
-</style></head><body>
-<h1>✦ BLOODSEAL LIVE</h1>
-<div class="sub" id="st">Connecting to Rust vault...</div>
-<table><thead><tr><th>Seq</th><th>Event</th><th>Detail</th><th>Hash</th></tr></thead><tbody id="tb"></tbody></table>
-<script>
-async function tick(){
-  try{
-    const r = await fetch('/api/events');
-    const rows = await r.json();
-    document.getElementById('st').textContent = rows.length + ' verified events (auto-refresh 2s)';
-    const tb = document.getElementById('tb'); tb.innerHTML = '';
-    for(const e of rows.slice().reverse()){
-      const tr = document.createElement('tr');
-      const a = document.createElement('td'); a.textContent = e.seq;
-      const b = document.createElement('td'); b.className = e.event; b.textContent = e.event;
-      const c = document.createElement('td'); c.textContent = e.detail;
-      const d = document.createElement('td'); const cd = document.createElement('code'); cd.textContent = e.hash.slice(0,16)+'..'; d.appendChild(cd);
-      tr.append(a,b,c,d); tb.appendChild(tr);
-    }
-  }catch(err){ document.getElementById('st').textContent = 'Disconnected: '+err; }
-}
-tick(); setInterval(tick, 2000);
-</script></body></html>"#;
 
 // --- Feature #3: `guard` CLI wrapper ---
 pub(crate) fn run_guard(
@@ -90,38 +52,6 @@ pub(crate) fn run_guard(
     let status = Command::new(&cmd[0]).args(&cmd[1..]).status().map_err(|e| format!("guard exec failed: {e}"))?;
     append_log(log, "ALLOWED", &format!("guard_exec cap={cap} target={target} rc={}", status.code().unwrap_or(-1)))?;
     Ok(format!("GUARD_OK rc={}", status.code().unwrap_or(-1)))
-}
-
-// --- Feature #4: `serve` embedded live HTTP cockpit ---
-fn log_to_json_array(log: &Path) -> String {
-    let Ok(text) = std::fs::read_to_string(log) else { return "[]".into(); };
-    let items: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    format!("[{}]", items.join(","))
-}
-
-pub(crate) fn run_serve(log: &Path, port: u16, smoke: bool) -> Result<String, String> {
-    let addr = format!("127.0.0.1:{port}");
-    let listener = TcpListener::bind(&addr).map_err(|e| format!("bind {addr} failed: {e}"))?;
-    let actual_port = listener.local_addr().map_err(|e| e.to_string())?.port();
-    if smoke {
-        let json = log_to_json_array(log);
-        return Ok(format!("SERVE_SMOKE_OK http://127.0.0.1:{actual_port} html_bytes={} json_bytes={}", LIVE_COCKPIT_HTML.len(), json.len()));
-    }
-    println!("BloodSeal live cockpit listening on http://127.0.0.1:{actual_port} (Ctrl+C to stop)");
-    for stream in listener.incoming().flatten() {
-        let mut s = stream;
-        let mut buf = [0u8; 1024];
-        let n = s.read(&mut buf).unwrap_or(0);
-        let req = String::from_utf8_lossy(&buf[..n]);
-        let (ctype, body) = if req.starts_with("GET /api/events") {
-            ("application/json", log_to_json_array(log))
-        } else {
-            ("text/html; charset=utf-8", LIVE_COCKPIT_HTML.to_owned())
-        };
-        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-        let _ = s.write_all(resp.as_bytes());
-    }
-    Ok("SERVE_STOPPED".into())
 }
 
 // --- Feature #11: `policy-diff` old vs new Cedar impact preview ---

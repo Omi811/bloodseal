@@ -1,10 +1,17 @@
-# BloodSeal v0.5 — Proof-Carrying Execution Kernel
+# BloodSeal v0.7 — Unified 4-Product Proof-Carrying Runtime
 
 ![BloodSeal Concept](assets/bloodseal-concept.jpg)
 
 **AI proposes. Blood proves. Wasmtime cages. Cedar permits. Rust enforces.**
 
-A runnable, multi-domain **proof-carrying execution kernel** sitting between *any* AI model and the real world:
+One zero-framework Rust binary (`bloodseal-enforcer serve --port 7777`) serving an **interactive 4-product dark-obsidian command center** on `http://127.0.0.1:7777`:
+
+1. **🛡 Agent Firewall:** Clickable attack simulator (`shell.exec`, `net.exfil`, `../../secret.env`, forged Ed25519 sig, rogue WIT component), custom policy runner, and **live Approve/Kill human confirmation queue**.
+2. **⚡ Fintech Chaos Gate:** Fires real 8-event UPI/webhook storms (duplicate retries, forged receipt, over-refund via Wasmtime, undeclared `fs.delete`) with live ledger meter & Ed25519 pubkey receipt card.
+3. **🕵 Flight Recorder & Audit:** Search bar, event filter pills, **time-travel `Seq A` vs `Seq B` diff**, live **`Tamper Seq #2` → `CHAIN: BROKEN @ #2`**, **`Restore Chain`**, and `audit.jsonl` download.
+4. **⚙ Runtime Standard:** 5-tier / 10-language map + copy-paste CLI reference.
+
+## Stack
 
 1. **Gate 1 — Proposer (`proposer.py`, `proposer/refund.baml`):** Zero-dep **Gemini Helium (`gemini-helium`)** / OpenAI-compatible client (also works with LM Studio over Vulkan on AMD RX 580, or Ollama) returning strictly typed JSON proposals.
 2. **Gate 2 — Verifier (`blood-verifier/` + `specs/`):** Real **Blood `v0.0.28`** `verify.Model` finite model checker proving no over-refund/double-refund under duplicate webhooks and timeouts, plus **Quint** distributed spec (`specs/refund_dist.qnt`) and **Lean 4** infinite theorem (`specs/refund_infinite.lean`).

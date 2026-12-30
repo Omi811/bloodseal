@@ -9,6 +9,7 @@
 
 mod extras;
 mod play;
+mod server;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use std::collections::{BTreeMap, BTreeSet};
@@ -71,7 +72,7 @@ fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     out
 }
 
-fn to_hex(bytes: &[u8]) -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() }
+pub(crate) fn to_hex(bytes: &[u8]) -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() }
 pub(crate) fn sha256_hex(data: &[u8]) -> String { to_hex(&sha256_bytes(data)) }
 
 fn from_hex(s: &str) -> Result<Vec<u8>, String> {
@@ -185,7 +186,7 @@ pub(crate) fn parse_json(text: &str) -> Result<Json, String> {
     Ok(v)
 }
 
-fn json_escape(s: &str) -> String {
+pub(crate) fn json_escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n").replace('\r', "\\r").replace('\t', "\\t")
 }
 
@@ -635,7 +636,7 @@ fn main() -> ExitCode {
         })(),
         Some("serve") => (|| -> Result<String, String> {
             let port: u16 = opt_flag(&args, "--port").map(|s| s.parse::<u16>()).transpose().map_err(|e| e.to_string())?.unwrap_or(7777);
-            extras::run_serve(Path::new(flag(&args, "--log")?), port, has_flag(&args, "--smoke"))
+            server::run_serve(Path::new(flag(&args, "--log")?), port, has_flag(&args, "--smoke"))
         })(),
         Some("policy-diff") => (|| -> Result<String, String> {
             extras::run_policy_diff(Path::new(flag(&args, "--old")?), Path::new(flag(&args, "--new")?), Path::new(flag(&args, "--log")?))

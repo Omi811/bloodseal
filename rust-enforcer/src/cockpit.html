@@ -1,0 +1,401 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>BloodSeal — Proof-Carrying Runtime</title>
+<style>
+  :root{--bg:#0b0d12;--sf:#121620;--sf2:#171c28;--ln:#262d3d;--fg:#eef2f7;--mut:#8a94a6;--grn:#10b981;--red:#ef4444;--amb:#f59e0b;--cyn:#22d3ee;--vio:#a78bfa;}
+  *{box-sizing:border-box}
+  body{margin:0;background:radial-gradient(1200px 600px at 80% -10%,rgba(167,139,250,.09),transparent 60%),radial-gradient(900px 500px at 10% 0%,rgba(239,68,68,.07),transparent 55%),var(--bg);color:var(--fg);font:14px/1.5 ui-sans-serif,system-ui,-apple-system,sans-serif;padding:24px;min-height:100vh}
+  .wrap{max-width:1240px;margin:0 auto}
+  header{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:14px;padding-bottom:18px;border-bottom:1px solid var(--ln);margin-bottom:18px}
+  .brand{display:flex;align-items:center;gap:12px}
+  .logo{width:38px;height:38px;border-radius:11px;background:linear-gradient(135deg,#ef4444,#7f1d1d);border:1px solid rgba(255,255,255,.18);display:grid;place-items:center;font-size:18px;box-shadow:0 0 24px rgba(239,68,68,.3)}
+  h1{margin:0;font-size:20px;letter-spacing:.1em}
+  .sub{font-size:12px;color:var(--mut);letter-spacing:.05em}
+  .badges{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+  .badge{padding:5px 11px;border-radius:999px;font-size:11px;font-weight:700;letter-spacing:.06em;border:1px solid var(--ln);background:var(--sf)}
+  .ok{color:var(--grn);border-color:rgba(16,185,129,.45);background:rgba(16,185,129,.09)}
+  .bad{color:var(--red);border-color:rgba(239,68,68,.45);background:rgba(239,68,68,.12)}
+  .info{color:var(--cyn);border-color:rgba(34,211,238,.35);background:rgba(34,211,238,.08)}
+  .tabs{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:18px}
+  .tab{padding:9px 15px;border-radius:10px;border:1px solid var(--ln);background:var(--sf);color:var(--mut);cursor:pointer;font-weight:600;font-size:13px;transition:.15s}
+  .tab:hover{color:var(--fg);border-color:#3a4459}
+  .tab.active{color:var(--fg);border-color:var(--vio);background:rgba(167,139,250,.14);box-shadow:0 0 0 1px rgba(167,139,250,.25) inset}
+  .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin-bottom:18px}
+  .card{background:var(--sf);border:1px solid var(--ln);border-radius:14px;padding:15px 17px}
+  .k{font-size:11px;color:var(--mut);text-transform:uppercase;letter-spacing:.07em}
+  .v{font-size:25px;font-weight:700;margin-top:3px}
+  .panel{display:none}
+  .panel.active{display:block}
+  .grid2{display:grid;grid-template-columns:1.2fr .8fr;gap:14px;margin-bottom:16px}
+  @media(max-width:900px){.grid2{grid-template-columns:1fr}}
+  h2{margin:0 0 10px;font-size:14px;letter-spacing:.04em;color:#dbe2ee}
+  .chips{display:flex;flex-wrap:wrap;gap:8px}
+  .btn{border:1px solid var(--ln);background:var(--sf2);color:var(--fg);border-radius:9px;padding:8px 12px;font-size:12px;font-weight:600;cursor:pointer;transition:.12s}
+  .btn:hover{border-color:#4b5563;transform:translateY(-1px)}
+  .btn.g{border-color:rgba(16,185,129,.45);color:var(--grn);background:rgba(16,185,129,.08)}
+  .btn.r{border-color:rgba(239,68,68,.45);color:var(--red);background:rgba(239,68,68,.08)}
+  .btn.a{border-color:rgba(245,158,11,.45);color:var(--amb);background:rgba(245,158,11,.08)}
+  .btn.c{border-color:rgba(34,211,238,.45);color:var(--cyn);background:rgba(34,211,238,.08)}
+  .btn.v{border-color:rgba(167,139,250,.55);color:var(--vio);background:rgba(167,139,250,.12)}
+  .row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+  input,select{background:var(--bg);color:var(--fg);border:1px solid var(--ln);border-radius:8px;padding:8px 10px;font-size:13px}
+  .trace{margin-top:12px;background:var(--bg);border:1px solid var(--ln);border-radius:10px;padding:12px;font:12px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace;color:#cbd5e1;white-space:pre-wrap;min-height:66px}
+  .pending-item{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:9px 11px;border:1px solid rgba(245,158,11,.35);background:rgba(245,158,11,.07);border-radius:9px;margin-bottom:8px;font-size:12px}
+  .meter{height:10px;background:var(--bg);border-radius:999px;overflow:hidden;border:1px solid var(--ln);margin:10px 0 6px}
+  .fill{height:100%;background:linear-gradient(90deg,var(--grn),var(--cyn));transition:.25s}
+  .table-wrap{background:var(--sf);border:1px solid var(--ln);border-radius:14px;overflow:hidden;overflow-x:auto}
+  table{width:100%;border-collapse:collapse}
+  th,td{padding:9px 12px;border-bottom:1px solid var(--ln);text-align:left;vertical-align:top;font-size:13px}
+  th{font-size:11px;color:var(--mut);text-transform:uppercase;letter-spacing:.06em;background:var(--sf2)}
+  tr.broken{background:rgba(239,68,68,.1)}
+  code{font:12px ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--cyn)}
+  .ev{font-weight:700;font-size:11px;letter-spacing:.04em}
+  .ev-COMMITTED,.ev-ALLOWED{color:var(--grn)}
+  .ev-NOOP_IDEMPOTENT{color:var(--amb)}
+  .ev-DENIED,.ev-ROLLED_BACK{color:var(--red)}
+  .tier{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;padding:12px 15px;border:1px solid var(--ln);border-radius:11px;background:var(--sf2);margin-bottom:9px}
+  .pill{padding:3px 9px;border-radius:999px;font-size:11px;border:1px solid var(--ln);background:var(--bg);color:#d1d5db}
+  .toast{position:fixed;right:20px;bottom:20px;padding:10px 14px;border-radius:10px;background:var(--sf2);border:1px solid var(--ln);font-size:12px;box-shadow:0 12px 30px rgba(0,0,0,.45);display:none}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <div class="logo">✦</div>
+      <div>
+        <h1>BLOODSEAL</h1>
+        <div class="sub">Proof-Carrying Runtime &middot; AI Proposes &middot; Blood Proves &middot; Wasmtime Cages &middot; Rust Enforces</div>
+      </div>
+    </div>
+    <div class="badges">
+      <span class="badge info">ED25519</span>
+      <span class="badge info">CEDAR</span>
+      <span class="badge info" id="bWasm">WIT/WASM</span>
+      <span class="badge ok" id="bChain">CHAIN: CHECKING</span>
+    </div>
+  </header>
+
+  <div class="tabs">
+    <button class="tab active" data-tab="firewall">🛡 Agent Firewall</button>
+    <button class="tab" data-tab="chaos">⚡ Fintech Chaos Gate</button>
+    <button class="tab" data-tab="audit">🕵 Flight Recorder &amp; Audit</button>
+    <button class="tab" data-tab="runtime">⚙ Runtime Standard</button>
+  </div>
+
+  <div class="kpis">
+    <div class="card"><div class="k">Total Events</div><div class="v" id="kTotal">0</div></div>
+    <div class="card"><div class="k">Allowed / Committed</div><div class="v" style="color:var(--grn)" id="kOk">0</div></div>
+    <div class="card"><div class="k">Idempotent No-Ops</div><div class="v" style="color:var(--amb)" id="kNoop">0</div></div>
+    <div class="card"><div class="k">Denied / Rolled Back</div><div class="v" style="color:var(--red)" id="kBad">0</div></div>
+    <div class="card"><div class="k">Ledger Refunded</div><div class="v" style="color:var(--cyn)" id="kLedger">0/100</div></div>
+  </div>
+
+  <!-- TAB 1: AGENT FIREWALL -->
+  <section class="panel active" id="p-firewall">
+    <div class="grid2">
+      <div class="card">
+        <h2>Attack &amp; Action Simulator (Hits Real Rust Vault)</h2>
+        <div class="chips">
+          <button class="btn g" onclick="act('valid_refund')">✓ Refund 60 (k1)</button>
+          <button class="btn a" onclick="act('dup_webhook')">↻ Replay Webhook (k1)</button>
+          <button class="btn r" onclick="act('forge_sig')">✕ Forge Ed25519 Sig</button>
+          <button class="btn r" onclick="act('over_refund')">✕ Over-Refund 60 (k3)</button>
+          <button class="btn r" onclick="act('shell_exec')">✕ Try shell.exec</button>
+          <button class="btn r" onclick="act('net_exfil')">✕ Try net.exfil</button>
+          <button class="btn r" onclick="act('traversal')">✕ ../../secret.env</button>
+          <button class="btn a" onclick="act('queue_trash')">⏳ Request fs.trash</button>
+          <button class="btn r" onclick="act('rogue_wasm')">✕ Rogue WIT Component</button>
+        </div>
+        <div class="row" style="margin-top:14px">
+          <select id="cCap">
+            <option value="mcp.search">mcp.search</option>
+            <option value="fs.read">fs.read</option>
+            <option value="shell.exec">shell.exec (forbid)</option>
+            <option value="net.exfil">net.exfil (forbid)</option>
+            <option value="fs.delete">fs.delete (forbid)</option>
+          </select>
+          <input id="cTarget" value="/workspace/safe/docs" style="flex:1;min-width:200px" />
+          <button class="btn c" onclick="runCustom()">Execute</button>
+        </div>
+        <div class="trace" id="trace">✦ Ready — click any chip above to fire a real request through Ed25519 → Cedar → Wasmtime → Sandbox → Hash-Chain.</div>
+      </div>
+      <div class="card">
+        <h2>Pending Human Approvals <span class="sub" id="pCount">(0)</span></h2>
+        <div id="pendingBox"><div class="sub">No risky actions waiting. Click “Request fs.trash” to test the approve/kill gate.</div></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 2: FINTECH CHAOS GATE -->
+  <section class="panel" id="p-chaos">
+    <div class="grid2">
+      <div class="card">
+        <h2>UPI / Webhook Chaos Storm</h2>
+        <div class="sub" style="margin-bottom:12px">Fires 8 real adversarial events (valid charge refund, duplicate webhooks, forged receipt, over-refund, undeclared cap) straight through Ed25519 + Cedar + Wasmtime + atomic rollback.</div>
+        <div class="row">
+          <button class="btn v" onclick="runChaos()">⚡ Run Chaos Burst (8 Events)</button>
+          <button class="btn" onclick="resetVault()">↺ Reset Sandbox</button>
+        </div>
+        <div class="meter"><div class="fill" id="mFill" style="width:0%"></div></div>
+        <div class="sub" id="mText">Ledger utilization: 0 / 100</div>
+        <div class="trace" id="chaosOut">Click “Run Chaos Burst” to stress-test idempotency and rollback live.</div>
+      </div>
+      <div class="card">
+        <h2>Signed Compliance Receipt (Live Ed25519)</h2>
+        <div class="sub">Trusted verifier public key pinned by the Rust enforcer:</div>
+        <div class="trace" id="pkBox">Loading...</div>
+        <div class="row" style="margin-top:10px">
+          <a class="btn c" href="/api/export" style="text-decoration:none">↓ Export audit.jsonl</a>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 3: FLIGHT RECORDER & AUDIT -->
+  <section class="panel" id="p-audit">
+    <div class="card" style="margin-bottom:14px">
+      <div class="row" style="justify-content:space-between">
+        <div class="row">
+          <input id="q" placeholder="Search event, detail, or hash..." style="min-width:240px" />
+          <div class="chips" id="pills"></div>
+        </div>
+        <div class="row">
+          <button class="btn r" onclick="tamperRow()">⚡ Tamper Seq #2</button>
+          <button class="btn g" onclick="restoreChain()">↺ Restore Chain</button>
+          <button class="btn" onclick="resetVault()">Reset</button>
+        </div>
+      </div>
+      <div class="row" style="margin-top:12px;padding-top:10px;border-top:1px solid var(--ln)">
+        <span class="k">Time-Travel Diff:</span>
+        <label class="k">Seq A <input id="seqA" type="number" min="1" value="1" style="width:68px;padding:4px 8px" /></label>
+        <label class="k">Seq B <input id="seqB" type="number" min="1" value="14" style="width:68px;padding:4px 8px" /></label>
+        <span id="diffOut" style="font:12px ui-monospace,monospace;color:var(--cyn)"></span>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 4: RUNTIME STANDARD -->
+  <section class="panel" id="p-runtime">
+    <div class="grid2">
+      <div class="card">
+        <h2>5-Tier Proof-Carrying Architecture (10 Languages)</h2>
+        <div class="tier"><strong>1. Proposer</strong><div class="row"><span class="pill">Gemini Helium</span><span class="pill">BAML</span></div></div>
+        <div class="tier"><strong>2. Verifier</strong><div class="row"><span class="pill">Blood</span><span class="pill">Lean 4</span><span class="pill">Quint</span><span class="pill">Cedar</span></div></div>
+        <div class="tier"><strong>3. Sandbox</strong><div class="row"><span class="pill">WIT / Protobuf</span><span class="pill">WebAssembly</span></div></div>
+        <div class="tier"><strong>4. Enforcer</strong><div class="row"><span class="pill">Rust v0.6</span><span class="pill">eBPF (Linux)</span></div></div>
+        <div class="tier"><strong>5. Memory</strong><div class="row"><span class="pill">SQLite</span><span class="pill">SHA-256 Chain</span></div></div>
+      </div>
+      <div class="card">
+        <h2>CLI Commands</h2>
+        <div class="trace">bloodseal-enforcer play
+bloodseal-enforcer serve --log run_out\audit.jsonl --port 7777
+bloodseal-enforcer guard --cap ledger.read --target /ok -- cmd /c echo hi
+bloodseal-enforcer export-bsr --receipt r.json --out r.bsr
+bloodseal-enforcer policy-diff --old a.cedar --new b.cedar --log audit.jsonl
+py demo_loop.py --live --inject-bug --domain all</div>
+        <div class="row" style="margin-top:12px">
+          <a class="btn v" href="https://github.com/Omi811/bloodseal" target="_blank" style="text-decoration:none">Open github.com/Omi811/bloodseal ↗</a>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- SHARED LIVE AUDIT TABLE -->
+  <div class="table-wrap" style="margin-top:16px">
+    <table>
+      <thead><tr><th>Seq</th><th>Chain</th><th>Event</th><th>Detail</th><th>Hash</th></tr></thead>
+      <tbody id="tb"></tbody>
+    </table>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+let STATE = { events: [], pending: [], counts: {}, ledger: { charged: 100, refunded: 0 }, chain_ok: true, broken_at: null, pubkey: "", wasm_enabled: false };
+let FILTER = "ALL";
+let ACTIVE_TAB = "firewall";
+
+function toast(msg, isBad){
+  const t = document.getElementById("toast");
+  t.textContent = msg;
+  t.style.borderColor = isBad ? "var(--red)" : "var(--grn)";
+  t.style.display = "block";
+  clearTimeout(window._tt);
+  window._tt = setTimeout(() => t.style.display = "none", 2600);
+}
+
+for (const b of document.querySelectorAll(".tab")) {
+  b.onclick = () => {
+    ACTIVE_TAB = b.dataset.tab;
+    document.querySelectorAll(".tab").forEach(x => x.classList.toggle("active", x === b));
+    document.querySelectorAll(".panel").forEach(p => p.classList.toggle("active", p.id === "p-" + ACTIVE_TAB));
+  };
+}
+
+async function api(path, body){
+  const opt = body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {};
+  const r = await fetch(path, opt);
+  return r.json();
+}
+
+async function refresh(){
+  try {
+    STATE = await api("/api/state");
+    renderAll();
+  } catch (e) {
+    document.getElementById("bChain").textContent = "OFFLINE";
+    document.getElementById("bChain").className = "badge bad";
+  }
+}
+
+async function act(kind){
+  const res = await api("/api/action", { kind });
+  document.getElementById("trace").textContent =
+    `✦ 1. Intent : ${res.intent}\n✦ 2. Gate   : ${res.gate}\n✦ 3. Verdict: ${res.verdict}\n    Why     : ${res.detail}`;
+  toast(res.verdict, !res.ok);
+  await refresh();
+}
+
+async function runCustom(){
+  const cap = document.getElementById("cCap").value;
+  const target = document.getElementById("cTarget").value;
+  const res = await api("/api/action", { kind: "custom", cap, target });
+  document.getElementById("trace").textContent =
+    `✦ 1. Intent : ${cap} -> ${target}\n✦ 2. Gate   : ${res.gate}\n✦ 3. Verdict: ${res.verdict}\n    Why     : ${res.detail}`;
+  toast(res.verdict, !res.ok);
+  await refresh();
+}
+
+async function decide(id, decision){
+  const res = await api("/api/approval", { id, decision });
+  document.getElementById("trace").textContent =
+    `✦ Approval #${id}: ${decision.toUpperCase()}\n✦ Verdict: ${res.verdict} — ${res.detail}`;
+  toast(res.verdict, decision === "kill");
+  await refresh();
+}
+
+async function runChaos(){
+  const res = await api("/api/chaos", {});
+  document.getElementById("chaosOut").textContent = res.report;
+  toast("Chaos burst complete: " + res.blocked + " blocked, " + res.noops + " no-ops", false);
+  await refresh();
+}
+
+async function tamperRow(){
+  const res = await api("/api/tamper", { seq: 2 });
+  toast(res.message, true);
+  await refresh();
+}
+
+async function restoreChain(){
+  const res = await api("/api/restore", {});
+  toast(res.message, false);
+  await refresh();
+}
+
+async function resetVault(){
+  const res = await api("/api/reset", {});
+  document.getElementById("chaosOut").textContent = "Sandbox reset. Ledger back to 0 / 100.";
+  toast(res.message, false);
+  await refresh();
+}
+
+function renderPills(){
+  const pills = document.getElementById("pills");
+  if (!pills) return;
+  const types = ["ALL", "ALLOWED", "COMMITTED", "NOOP_IDEMPOTENT", "DENIED", "ROLLED_BACK"];
+  pills.innerHTML = "";
+  for (const t of types) {
+    const b = document.createElement("button");
+    b.className = "btn" + (FILTER === t ? " v" : "");
+    b.textContent = t;
+    b.onclick = () => { FILTER = t; renderTable(); renderPills(); };
+    pills.appendChild(b);
+  }
+}
+
+function renderTable(){
+  const qEl = document.getElementById("q");
+  const q = qEl ? qEl.value.toLowerCase() : "";
+  const tb = document.getElementById("tb");
+  tb.innerHTML = "";
+  for (const r of STATE.events.slice().reverse()) {
+    if (FILTER !== "ALL" && r.event !== FILTER) continue;
+    if (q && !(r.event + " " + r.detail + " " + r.hash).toLowerCase().includes(q)) continue;
+    const tr = document.createElement("tr");
+    if (!r.ok) tr.className = "broken";
+    const td1 = document.createElement("td"); td1.textContent = r.seq;
+    const tdC = document.createElement("td"); tdC.innerHTML = `<span class="ev ${r.ok ? "ev-ALLOWED" : "ev-DENIED"}">${r.ok ? "OK" : "BAD"}</span>`;
+    const td2 = document.createElement("td"); const sp = document.createElement("span"); sp.className = "ev ev-" + r.event; sp.textContent = r.event; td2.appendChild(sp);
+    const td3 = document.createElement("td"); td3.textContent = r.detail;
+    const td4 = document.createElement("td"); const cd = document.createElement("code"); cd.textContent = r.hash.slice(0, 16) + ".."; cd.title = "prev=" + r.prev_hash + "\nhash=" + r.hash; td4.appendChild(cd);
+    tr.append(td1, tdC, td2, td3, td4);
+    tb.appendChild(tr);
+  }
+}
+
+function renderDiff(){
+  const el = document.getElementById("diffOut");
+  if (!el) return;
+  const a = parseInt(document.getElementById("seqA").value || "1", 10);
+  const b = parseInt(document.getElementById("seqB").value || String(STATE.events.length || 1), 10);
+  const lo = Math.min(a, b), hi = Math.max(a, b);
+  const slice = STATE.events.filter(r => r.seq >= lo && r.seq <= hi);
+  const ok = slice.filter(r => r.event === "ALLOWED" || r.event === "COMMITTED").length;
+  const bad = slice.filter(r => r.event === "DENIED" || r.event === "ROLLED_BACK").length;
+  el.textContent = `window #${lo}..#${hi} (${slice.length} events) · ok=${ok} · blocked=${bad}`;
+}
+
+function renderAll(){
+  const c = STATE.counts || {};
+  document.getElementById("kTotal").textContent = STATE.events.length;
+  document.getElementById("kOk").textContent = (c.ALLOWED || 0) + (c.COMMITTED || 0);
+  document.getElementById("kNoop").textContent = c.NOOP_IDEMPOTENT || 0;
+  document.getElementById("kBad").textContent = (c.DENIED || 0) + (c.ROLLED_BACK || 0);
+  const lr = STATE.ledger || { charged: 100, refunded: 0 };
+  document.getElementById("kLedger").textContent = `${lr.refunded}/${lr.charged}`;
+  document.getElementById("mFill").style.width = Math.min(100, (lr.refunded / Math.max(1, lr.charged)) * 100) + "%";
+  document.getElementById("mText").textContent = `Ledger utilization: ${lr.refunded} / ${lr.charged}`;
+
+  const bc = document.getElementById("bChain");
+  bc.textContent = STATE.chain_ok ? "CHAIN: INTACT" : `CHAIN: BROKEN @ #${STATE.broken_at}`;
+  bc.className = "badge " + (STATE.chain_ok ? "ok" : "bad");
+  const bw = document.getElementById("bWasm");
+  bw.textContent = STATE.wasm_enabled ? "WIT/WASM: ON" : "WIT/WASM: N/A";
+  bw.className = "badge " + (STATE.wasm_enabled ? "ok" : "info");
+  document.getElementById("pkBox").textContent = `alg: Ed25519\npubkey: ${STATE.pubkey}\nspec: refund-settlement-v1 / mcp-firewall-v1 / file-cleanup-v1`;
+
+  const pBox = document.getElementById("pendingBox");
+  document.getElementById("pCount").textContent = `(${STATE.pending.length})`;
+  pBox.innerHTML = "";
+  if (!STATE.pending.length) {
+    const d = document.createElement("div"); d.className = "sub";
+    d.textContent = "No risky actions waiting. Click “Request fs.trash” to test approve/kill.";
+    pBox.appendChild(d);
+  } else {
+    for (const item of STATE.pending) {
+      const div = document.createElement("div"); div.className = "pending-item";
+      const txt = document.createElement("div"); txt.textContent = `#${item.id}  ${item.cap}  →  ${item.target}`;
+      const btns = document.createElement("div"); btns.className = "row";
+      const ba = document.createElement("button"); ba.className = "btn g"; ba.textContent = "Approve"; ba.onclick = () => decide(item.id, "approve");
+      const bk = document.createElement("button"); bk.className = "btn r"; bk.textContent = "Kill"; bk.onclick = () => decide(item.id, "kill");
+      btns.append(ba, bk); div.append(txt, btns); pBox.appendChild(div);
+    }
+  }
+  renderPills();
+  renderTable();
+  renderDiff();
+}
+
+document.getElementById("q").addEventListener("input", renderTable);
+document.getElementById("seqA").addEventListener("input", renderDiff);
+document.getElementById("seqB").addEventListener("input", renderDiff);
+refresh();
+setInterval(refresh, 3000);
+</script>
+</body>
+</html>
