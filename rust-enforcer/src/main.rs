@@ -121,14 +121,16 @@ impl<'a> Parser<'a> {
     }
     fn parse_str(&mut self) -> Result<String, String> {
         self.expect(b'"')?;
-        let mut out = String::new();
+        let mut out = Vec::new();
         while self.i < self.s.len() {
             let b = self.s[self.i]; self.i += 1;
-            if b == b'"' { return Ok(out); }
+            if b == b'"' {
+                return String::from_utf8(out).map_err(|_| "invalid UTF-8 in JSON string".into());
+            }
             if b == b'\\' {
                 let esc = *self.s.get(self.i).ok_or("unterminated escape")?; self.i += 1;
-                out.push(match esc { b'"' => '"', b'\\' => '\\', b'n' => '\n', b'r' => '\r', b't' => '\t', _ => return Err("unsupported escape".into()) });
-            } else { out.push(b as char); }
+                out.push(match esc { b'"' => b'"', b'\\' => b'\\', b'/' => b'/', b'n' => b'\n', b'r' => b'\r', b't' => b'\t', _ => return Err("unsupported escape".into()) });
+            } else { out.push(b); }
         }
         Err("unterminated string".into())
     }
@@ -689,8 +691,13 @@ mod tests {
     }
 
     #[test]
-    fn sha256_matches_fips_vector() {
+    fn sha256_utf8_json_and_sandbox_prefix_guards() {
         assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        let parsed = parse_json("{\"note\":\"refund ₹60 — ok\\/done\"}").unwrap();
+        assert_eq!(parsed.as_obj().unwrap().get("note").unwrap().as_str().unwrap(), "refund ₹60 — ok/done");
+        assert!(!is_inside_sandbox("/workspace/safe", "/workspace/safevil/secret"));
+        assert!(is_inside_sandbox("/workspace/safe", "/workspace/safe/docs/a.md"));
+        assert!(!is_inside_sandbox("/workspace/safe", "/workspace/safe/../etc/passwd"));
     }
 
     #[test]

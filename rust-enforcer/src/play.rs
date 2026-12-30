@@ -328,7 +328,13 @@ fn tamper_log_seq(s: &mut Session, target_seq: usize) {
         println!("  {DIM}Invalid seq {target_seq}{RST}");
         return;
     }
-    lines[target_seq - 1] = lines[target_seq - 1].replace("k1", "kX").replace("60", "99").replace("DENIED", "ALLOWD");
+    let line = &lines[target_seq - 1];
+    let mutated = if line.contains("\"detail\":\"") {
+        line.replacen("\"detail\":\"", "\"detail\":\"TAMPERED_", 1)
+    } else {
+        format!("{line}X")
+    };
+    lines[target_seq - 1] = mutated;
     let _ = fs::write(&s.log, lines.join("\n") + "\n");
     s.tampered_seq = Some(target_seq);
     println!("  {RED}⚡ Tampered row #{target_seq}! Watch every row from #{target_seq} onward turn BAD.{RST}");

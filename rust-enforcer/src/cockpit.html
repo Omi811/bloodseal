@@ -218,6 +218,9 @@ py demo_loop.py --live --inject-bug --domain all</div>
 let STATE = { events: [], pending: [], counts: {}, ledger: { charged: 100, refunded: 0 }, chain_ok: true, broken_at: null, pubkey: "", wasm_enabled: false };
 let FILTER = "ALL";
 let ACTIVE_TAB = "firewall";
+let SEQ_B_EDITED = false;
+let LAST_PENDING_KEY = "";
+let LAST_PILLS_KEY = "";
 
 function toast(msg, isBad){
   const t = document.getElementById("toast");
@@ -239,7 +242,9 @@ for (const b of document.querySelectorAll(".tab")) {
 async function api(path, body){
   const opt = body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {};
   const r = await fetch(path, opt);
-  return r.json();
+  const data = await r.json().catch(() => ({ ok: false, error: "Invalid server response" }));
+  if (!r.ok) return Object.assign({ ok: false, verdict: "ERROR", detail: data.error || data.message || ("HTTP " + r.status), gate: "HTTP" }, data);
+  return data;
 }
 
 async function refresh(){
@@ -253,60 +258,79 @@ async function refresh(){
 }
 
 async function act(kind){
-  const res = await api("/api/action", { kind });
-  document.getElementById("trace").textContent =
-    `✦ 1. Intent : ${res.intent}\n✦ 2. Gate   : ${res.gate}\n✦ 3. Verdict: ${res.verdict}\n    Why     : ${res.detail}`;
-  toast(res.verdict, !res.ok);
-  await refresh();
+  try {
+    const res = await api("/api/action", { kind });
+    document.getElementById("trace").textContent =
+      `✦ 1. Intent : ${res.intent || kind}\n✦ 2. Gate   : ${res.gate || "Vault"}\n✦ 3. Verdict: ${res.verdict}\n    Why     : ${res.detail}`;
+    toast(res.verdict, !res.ok);
+    await refresh();
+  } catch (e) { toast("Request failed: " + e.message, true); }
 }
 
 async function runCustom(){
-  const cap = document.getElementById("cCap").value;
-  const target = document.getElementById("cTarget").value;
-  const res = await api("/api/action", { kind: "custom", cap, target });
-  document.getElementById("trace").textContent =
-    `✦ 1. Intent : ${cap} -> ${target}\n✦ 2. Gate   : ${res.gate}\n✦ 3. Verdict: ${res.verdict}\n    Why     : ${res.detail}`;
-  toast(res.verdict, !res.ok);
-  await refresh();
+  try {
+    const cap = document.getElementById("cCap").value;
+    const target = document.getElementById("cTarget").value;
+    const res = await api("/api/action", { kind: "custom", cap, target });
+    document.getElementById("trace").textContent =
+      `✦ 1. Intent : ${cap} -> ${target}\n✦ 2. Gate   : ${res.gate || "Vault"}\n✦ 3. Verdict: ${res.verdict}\n    Why     : ${res.detail}`;
+    toast(res.verdict, !res.ok);
+    await refresh();
+  } catch (e) { toast("Request failed: " + e.message, true); }
 }
 
 async function decide(id, decision){
-  const res = await api("/api/approval", { id, decision });
-  document.getElementById("trace").textContent =
-    `✦ Approval #${id}: ${decision.toUpperCase()}\n✦ Verdict: ${res.verdict} — ${res.detail}`;
-  toast(res.verdict, decision === "kill");
-  await refresh();
+  try {
+    const res = await api("/api/approval", { id, decision });
+    document.getElementById("trace").textContent =
+      `✦ Approval #${id}: ${decision.toUpperCase()}\n✦ Verdict: ${res.verdict} — ${res.detail}`;
+    toast(res.verdict, decision === "kill" || !res.ok);
+    await refresh();
+  } catch (e) { toast("Request failed: " + e.message, true); }
 }
 
 async function runChaos(){
-  const res = await api("/api/chaos", {});
-  document.getElementById("chaosOut").textContent = res.report;
-  toast("Chaos burst complete: " + res.blocked + " blocked, " + res.noops + " no-ops", false);
-  await refresh();
+  try {
+    const res = await api("/api/chaos", {});
+    document.getElementById("chaosOut").textContent = res.report || res.detail || "Chaos failed.";
+    toast(res.blocked !== undefined ? ("Chaos burst complete: " + res.blocked + " blocked, " + res.noops + " no-ops") : "Chaos error", res.blocked === undefined);
+    await refresh();
+  } catch (e) { toast("Request failed: " + e.message, true); }
 }
 
 async function tamperRow(){
-  const res = await api("/api/tamper", { seq: 2 });
-  toast(res.message, true);
-  await refresh();
+  try {
+    const res = await api("/api/tamper", { seq: 2 });
+    toast(res.message || res.detail, true);
+    await refresh();
+  } catch (e) { toast("Request failed: " + e.message, true); }
 }
 
 async function restoreChain(){
-  const res = await api("/api/restore", {});
-  toast(res.message, false);
-  await refresh();
+  try {
+    const res = await api("/api/restore", {});
+    toast(res.message || res.detail, !res.ok);
+    await refresh();
+  } catch (e) { toast("Request failed: " + e.message, true); }
 }
 
 async function resetVault(){
-  const res = await api("/api/reset", {});
-  document.getElementById("chaosOut").textContent = "Sandbox reset. Ledger back to 0 / 100.";
-  toast(res.message, false);
-  await refresh();
+  try {
+    const res = await api("/api/reset", {});
+    SEQ_B_EDITED = false;
+    document.getElementById("seqA").value = "1";
+    document.getElementById("seqB").value = "1";
+    document.getElementById("trace").textContent = "✦ Sandbox reset — ready for new requests.";
+    document.getElementById("chaosOut").textContent = "Sandbox reset. Ledger back to 0 / 100.";
+    toast(res.message || res.detail, !res.ok);
+    await refresh();
+  } catch (e) { toast("Request failed: " + e.message, true); }
 }
 
 function renderPills(){
   const pills = document.getElementById("pills");
-  if (!pills) return;
+  if (!pills || LAST_PILLS_KEY === FILTER) return;
+  LAST_PILLS_KEY = FILTER;
   const types = ["ALL", "ALLOWED", "COMMITTED", "NOOP_IDEMPOTENT", "DENIED", "ROLLED_BACK"];
   pills.innerHTML = "";
   for (const t of types) {
@@ -329,7 +353,7 @@ function renderTable(){
     const tr = document.createElement("tr");
     if (!r.ok) tr.className = "broken";
     const td1 = document.createElement("td"); td1.textContent = r.seq;
-    const tdC = document.createElement("td"); tdC.innerHTML = `<span class="ev ${r.ok ? "ev-ALLOWED" : "ev-DENIED"}">${r.ok ? "OK" : "BAD"}</span>`;
+    const tdC = document.createElement("td"); const cs = document.createElement("span"); cs.className = "ev " + (r.ok ? "ev-ALLOWED" : "ev-DENIED"); cs.textContent = r.ok ? "OK" : "BAD"; tdC.appendChild(cs);
     const td2 = document.createElement("td"); const sp = document.createElement("span"); sp.className = "ev ev-" + r.event; sp.textContent = r.event; td2.appendChild(sp);
     const td3 = document.createElement("td"); td3.textContent = r.detail;
     const td4 = document.createElement("td"); const cd = document.createElement("code"); cd.textContent = r.hash.slice(0, 16) + ".."; cd.title = "prev=" + r.prev_hash + "\nhash=" + r.hash; td4.appendChild(cd);
@@ -371,20 +395,27 @@ function renderAll(){
 
   const pBox = document.getElementById("pendingBox");
   document.getElementById("pCount").textContent = `(${STATE.pending.length})`;
-  pBox.innerHTML = "";
-  if (!STATE.pending.length) {
-    const d = document.createElement("div"); d.className = "sub";
-    d.textContent = "No risky actions waiting. Click “Request fs.trash” to test approve/kill.";
-    pBox.appendChild(d);
-  } else {
-    for (const item of STATE.pending) {
-      const div = document.createElement("div"); div.className = "pending-item";
-      const txt = document.createElement("div"); txt.textContent = `#${item.id}  ${item.cap}  →  ${item.target}`;
-      const btns = document.createElement("div"); btns.className = "row";
-      const ba = document.createElement("button"); ba.className = "btn g"; ba.textContent = "Approve"; ba.onclick = () => decide(item.id, "approve");
-      const bk = document.createElement("button"); bk.className = "btn r"; bk.textContent = "Kill"; bk.onclick = () => decide(item.id, "kill");
-      btns.append(ba, bk); div.append(txt, btns); pBox.appendChild(div);
+  const pKey = JSON.stringify(STATE.pending);
+  if (pKey !== LAST_PENDING_KEY) {
+    LAST_PENDING_KEY = pKey;
+    pBox.innerHTML = "";
+    if (!STATE.pending.length) {
+      const d = document.createElement("div"); d.className = "sub";
+      d.textContent = "No risky actions waiting. Click “Request fs.trash” to test approve/kill.";
+      pBox.appendChild(d);
+    } else {
+      for (const item of STATE.pending) {
+        const div = document.createElement("div"); div.className = "pending-item";
+        const txt = document.createElement("div"); txt.textContent = `#${item.id}  ${item.cap}  →  ${item.target}`;
+        const btns = document.createElement("div"); btns.className = "row";
+        const ba = document.createElement("button"); ba.className = "btn g"; ba.textContent = "Approve"; ba.onclick = () => decide(item.id, "approve");
+        const bk = document.createElement("button"); bk.className = "btn r"; bk.textContent = "Kill"; bk.onclick = () => decide(item.id, "kill");
+        btns.append(ba, bk); div.append(txt, btns); pBox.appendChild(div);
+      }
     }
+  }
+  if (!SEQ_B_EDITED && STATE.events.length > 0) {
+    document.getElementById("seqB").value = String(STATE.events[STATE.events.length - 1].seq);
   }
   renderPills();
   renderTable();
@@ -393,7 +424,8 @@ function renderAll(){
 
 document.getElementById("q").addEventListener("input", renderTable);
 document.getElementById("seqA").addEventListener("input", renderDiff);
-document.getElementById("seqB").addEventListener("input", renderDiff);
+document.getElementById("seqB").addEventListener("input", () => { SEQ_B_EDITED = true; renderDiff(); });
+document.getElementById("cTarget").addEventListener("keydown", (e) => { if (e.key === "Enter") runCustom(); });
 refresh();
 setInterval(refresh, 3000);
 </script>

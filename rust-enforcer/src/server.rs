@@ -209,9 +209,17 @@ fn handle_action(st: &mut ServerState, kind: &str, cap: &str, target: &str) -> S
         }
         "rogue_wasm" => match (&st.wasmtime, &st.wasm_rogue) {
             (Some(wt), Some(rogue)) => {
-                let _ = Command::new(wt).args(["run", "--invoke", "attempt-escape()"]).arg(rogue).output();
-                let _ = append_log(&st.log, "DENIED", "wasm_missing_import=bloodseal:core/danger@0.1.0");
-                res_json(false, "rogue_component.wasm attempt-escape()", "Wasmtime Component Linker", "DENIED", "Instantiation refused: undeclared import bloodseal:core/danger@0.1.0.")
+                match Command::new(wt).args(["run", "--invoke", "attempt-escape()"]).arg(rogue).output() {
+                    Ok(out) if !out.status.success() => {
+                        let _ = append_log(&st.log, "DENIED", "wasm_missing_import=bloodseal:core/danger@0.1.0");
+                        res_json(false, "rogue_component.wasm attempt-escape()", "Wasmtime Component Linker", "DENIED", "Instantiation refused: undeclared import bloodseal:core/danger@0.1.0.")
+                    }
+                    Ok(_) => {
+                        let _ = append_log(&st.log, "DENIED", "wasm_unexpected_success=rogue_component");
+                        res_json(false, "rogue_component.wasm", "Wasmtime Linker", "ERROR", "Unexpected: rogue component exited 0.")
+                    }
+                    Err(e) => res_json(false, "rogue_component.wasm", "Wasmtime Linker", "ERROR", &format!("Failed to launch wasmtime: {e}")),
+                }
             }
             _ => res_json(false, "rogue_component.wasm", "Wasmtime Linker", "DENIED", "Build wasm-guest/build_components.ps1 to execute live."),
         },
@@ -253,8 +261,34 @@ fn handle_chaos(st: &mut ServerState) -> String {
     format!("{{\"ok\":{ok},\"noops\":{noops},\"blocked\":{blocked},\"report\":\"{}\"}}", json_escape(&report))
 }
 
-fn parse_http_body(raw: &str) -> &str {
-    raw.split("\r\n\r\n").nth(1).or_else(|| raw.split("\n\n").nth(1)).unwrap_or("{}")
+fn read_http_request(stream: &mut std::net::TcpStream) -> Option<(String, String)> {
+    const MAX_BODY: usize = 65_536;
+    let mut buf = Vec::with_capacity(2048);
+    let mut chunk = [0u8; 2048];
+    let header_end = loop {
+        let n = stream.read(&mut chunk).ok()?;
+        if n == 0 { return None; }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") { break pos + 4; }
+        if buf.len() > MAX_BODY { return None; }
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let content_len = head.lines()
+        .find_map(|ln| {
+            let (k, v) = ln.split_once(':')?;
+            if k.trim().eq_ignore_ascii_case("content-length") { v.trim().parse::<usize>().ok() } else { None }
+        })
+        .unwrap_or(0)
+        .min(MAX_BODY);
+    while buf.len() < header_end + content_len {
+        let n = stream.read(&mut chunk).ok()?;
+        if n == 0 { break; }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    let req_line = head.lines().next().unwrap_or("").to_owned();
+    let body_end = (header_end + content_len).min(buf.len());
+    let body = String::from_utf8_lossy(&buf[header_end..body_end]).into_owned();
+    Some((req_line, body))
 }
 
 pub(crate) fn run_serve(log: &Path, port: u16, smoke: bool) -> Result<String, String> {
@@ -270,69 +304,93 @@ pub(crate) fn run_serve(log: &Path, port: u16, smoke: bool) -> Result<String, St
     println!("BloodSeal Proof-Carrying Runtime listening on http://127.0.0.1:{actual_port} (Ctrl+C to stop)");
     for stream in listener.incoming().flatten() {
         let mut s = stream;
-        let mut buf = [0u8; 8192];
-        let n = s.read(&mut buf).unwrap_or(0);
-        if n == 0 { continue; }
-        let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
-        let req_line = raw.lines().next().unwrap_or("");
-        let body = parse_http_body(&raw);
+        let Some((req_line, body)) = read_http_request(&mut s) else { continue; };
 
-        let (ctype, disp, resp_body) = if req_line.starts_with("GET /api/state") || req_line.starts_with("GET /api/events") {
-            ("application/json", "", state_json(&st))
+        let (status, ctype, disp, resp_body) = if req_line.starts_with("GET / ") || req_line.starts_with("GET /index.html ") {
+            ("200 OK", "text/html; charset=utf-8", "", COCKPIT_HTML.to_owned())
+        } else if req_line.starts_with("GET /favicon.ico") {
+            ("204 No Content", "text/plain", "", String::new())
+        } else if req_line.starts_with("GET /api/state") || req_line.starts_with("GET /api/events") {
+            ("200 OK", "application/json", "", state_json(&st))
         } else if req_line.starts_with("GET /api/export") {
             let txt = fs::read_to_string(&st.log).unwrap_or_default();
-            ("application/x-ndjson", "Content-Disposition: attachment; filename=\"audit.jsonl\"\r\n", txt)
+            ("200 OK", "application/x-ndjson", "Content-Disposition: attachment; filename=\"audit.jsonl\"\r\n", txt)
         } else if req_line.starts_with("POST /api/action") {
-            let parsed = parse_json(body).ok();
-            let obj = parsed.as_ref().and_then(|j| j.as_obj().ok());
-            let kind = obj.and_then(|m| m.get("kind")).and_then(|v| v.as_str().ok()).unwrap_or("");
-            let cap = obj.and_then(|m| m.get("cap")).and_then(|v| v.as_str().ok()).unwrap_or("mcp.search");
-            let target = obj.and_then(|m| m.get("target")).and_then(|v| v.as_str().ok()).unwrap_or("/workspace/safe/docs");
-            ("application/json", "", handle_action(&mut st, kind, cap, target))
+            match parse_json(&body) {
+                Ok(parsed) => {
+                    let obj = parsed.as_obj().ok();
+                    let kind = obj.and_then(|m| m.get("kind")).and_then(|v| v.as_str().ok()).unwrap_or("");
+                    let cap = obj.and_then(|m| m.get("cap")).and_then(|v| v.as_str().ok()).unwrap_or("mcp.search");
+                    let target = obj.and_then(|m| m.get("target")).and_then(|v| v.as_str().ok()).unwrap_or("/workspace/safe/docs");
+                    ("200 OK", "application/json", "", handle_action(&mut st, kind, cap, target))
+                }
+                Err(e) => ("400 Bad Request", "application/json", "", format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&e))),
+            }
         } else if req_line.starts_with("POST /api/approval") {
-            let parsed = parse_json(body).ok();
-            let obj = parsed.as_ref().and_then(|j| j.as_obj().ok());
-            let id = obj.and_then(|m| m.get("id")).and_then(|v| v.as_num().ok()).unwrap_or(0);
-            let dec = obj.and_then(|m| m.get("decision")).and_then(|v| v.as_str().ok()).unwrap_or("kill");
-            if let Some(pos) = st.pending.iter().position(|p| p.id == id) {
-                let item = st.pending.remove(pos);
-                let approved = dec == "approve";
-                let out = match enforce_action(&st.pk, &st.clean_policy, &st.clean_receipt, Some(&st.clean_cedar), &st.log, &item.cap, &item.target, approved) {
-                    Ok(v) => res_json(true, &item.cap, "Human Approval -> Cedar", v, "Operator approved; action logged."),
-                    Err(e) => res_json(false, &item.cap, "Human Approval -> Cedar", "DENIED", &e),
-                };
-                ("application/json", "", out)
-            } else {
-                ("application/json", "", res_json(false, "approval", "Queue", "NOT_FOUND", "Item no longer pending."))
+            match parse_json(&body) {
+                Ok(parsed) => {
+                    let obj = parsed.as_obj().ok();
+                    let id = obj.and_then(|m| m.get("id")).and_then(|v| v.as_num().ok()).unwrap_or(0);
+                    let dec = obj.and_then(|m| m.get("decision")).and_then(|v| v.as_str().ok()).unwrap_or("kill");
+                    if let Some(pos) = st.pending.iter().position(|p| p.id == id) {
+                        let item = st.pending.remove(pos);
+                        let approved = dec == "approve";
+                        let out = match enforce_action(&st.pk, &st.clean_policy, &st.clean_receipt, Some(&st.clean_cedar), &st.log, &item.cap, &item.target, approved) {
+                            Ok(v) => res_json(true, &item.cap, "Human Approval -> Cedar", v, "Operator approved; action logged."),
+                            Err(e) => res_json(false, &item.cap, "Human Approval -> Cedar", "DENIED", &e),
+                        };
+                        ("200 OK", "application/json", "", out)
+                    } else {
+                        ("404 Not Found", "application/json", "", res_json(false, "approval", "Queue", "NOT_FOUND", "Item no longer pending."))
+                    }
+                }
+                Err(e) => ("400 Bad Request", "application/json", "", format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&e))),
             }
         } else if req_line.starts_with("POST /api/chaos") {
-            ("application/json", "", handle_chaos(&mut st))
+            ("200 OK", "application/json", "", handle_chaos(&mut st))
         } else if req_line.starts_with("POST /api/tamper") {
-            if let Ok(txt) = fs::read_to_string(&st.log) {
-                if !st.backup.exists() { let _ = fs::write(&st.backup, &txt); }
-                let mut lines: Vec<String> = txt.lines().map(str::to_owned).collect();
-                if lines.len() >= 2 {
-                    lines[1] = lines[1].replace("60", "99").replace("k1", "kX").replace("COMMITTED", "TAMPERED_");
-                    let _ = fs::write(&st.log, lines.join("\n") + "\n");
+            let seq = parse_json(&body).ok()
+                .and_then(|j| j.as_obj().ok().and_then(|m| m.get("seq")).and_then(|v| v.as_num().ok()))
+                .unwrap_or(2) as usize;
+            match fs::read_to_string(&st.log) {
+                Ok(txt) => {
+                    let mut lines: Vec<String> = txt.lines().filter(|l| !l.trim().is_empty()).map(str::to_owned).collect();
+                    if seq == 0 || seq > lines.len() {
+                        ("400 Bad Request", "application/json", "", format!("{{\"ok\":false,\"message\":\"Need at least {seq} events to tamper row #{seq}.\"}}"))
+                    } else {
+                        if !st.backup.exists() { let _ = fs::write(&st.backup, &txt); }
+                        let line = &lines[seq - 1];
+                        lines[seq - 1] = if line.contains("\"detail\":\"") {
+                            line.replacen("\"detail\":\"", "\"detail\":\"TAMPERED_", 1)
+                        } else {
+                            format!("{line}X")
+                        };
+                        let _ = fs::write(&st.log, lines.join("\n") + "\n");
+                        ("200 OK", "application/json", "", format!("{{\"ok\":true,\"message\":\"Tampered row #{seq} — watch the hash chain break!\"}}"))
+                    }
                 }
+                Err(_) => ("400 Bad Request", "application/json", "", "{\"ok\":false,\"message\":\"No audit log exists yet.\"}".into()),
             }
-            ("application/json", "", "{\"message\":\"Tampered row #2 — watch the hash chain break!\"}".into())
         } else if req_line.starts_with("POST /api/restore") {
             if let Ok(orig) = fs::read_to_string(&st.backup) {
                 let _ = fs::write(&st.log, orig);
                 let _ = fs::remove_file(&st.backup);
+                ("200 OK", "application/json", "", "{\"ok\":true,\"message\":\"Clean hash chain restored.\"}".into())
+            } else {
+                ("200 OK", "application/json", "", "{\"ok\":false,\"message\":\"No tampered backup to restore.\"}".into())
             }
-            ("application/json", "", "{\"message\":\"Clean hash chain restored.\"}".into())
         } else if req_line.starts_with("POST /api/reset") {
             let _ = fs::remove_file(&st.ledger);
             let _ = fs::remove_file(&st.log);
             let _ = fs::remove_file(&st.backup);
             st.pending.clear();
-            ("application/json", "", "{\"message\":\"Sandbox reset (ledger 0/100).\"}".into())
+            st.next_id = 1;
+            st.chaos_seq = 1;
+            ("200 OK", "application/json", "", "{\"ok\":true,\"message\":\"Sandbox reset (ledger 0/100).\"}".into())
         } else {
-            ("text/html; charset=utf-8", "", COCKPIT_HTML.to_owned())
+            ("404 Not Found", "application/json", "", "{\"ok\":false,\"error\":\"not found\"}".into())
         };
-        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\n{disp}Content-Length: {}\r\nConnection: close\r\n\r\n{resp_body}", resp_body.len());
+        let resp = format!("HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\n{disp}Content-Length: {}\r\nConnection: close\r\n\r\n{resp_body}", resp_body.len());
         let _ = s.write_all(resp.as_bytes());
     }
     let _ = fs::remove_dir_all(&st.dir);
