@@ -6,7 +6,9 @@
 
 One zero-framework Rust binary (`bloodseal-enforcer serve --port 7777`) serving an **interactive dark-obsidian command center** on `http://127.0.0.1:7777`:
 
-0. **🧠 JEPA World Model (`src/jepa.rs`):** Pure-Rust structured-state **JEPA** (`Enc_θ`, EMA stop-grad `Target Enc_ξ`, action-conditioned `Pred_φ`, **VICReg variance floor** against representation collapse, and safety energy head `E_ψ`) running *in front of* BloodSeal. Predicts next latent state + intrinsic-cost risk energy, **plans top-5 adversarial probes in latent space** and fires them at the real vault, and retrains online from live `audit.jsonl` outcomes. **Never bypasses Ed25519/Cedar/Wasmtime/Rust.**
+0. **🧠 JEPA World Model (`src/jepa.rs`, `src/traces.rs`, `jepa-train/train.py`):**
+   - Live in-binary structured-state **JEPA** (381 params, EMA target encoder + VICReg variance floor + Energy head) running *in front of* the vault — **never bypasses Ed25519/Cedar/Wasmtime/Rust.**
+   - **Trace-JEPA Phase 1 + 2:** `bloodseal-enforcer gen-traces --count 50000 --out run_out/traces.bin` packs real Cedar/sandbox/ledger transitions into compact `BST1` binary shards (`5.0 MB` for 50k traces, unseen attack families `8..=11` held out). `jepa-train/train.py` trains an 82k-param causal GRU **Trace-JEPA** (EMA target + multi-horizon `t+1,t+2,t+4` + full VICReg Var/Cov + supervised MLP baseline) and exports `trace_jepa.bin` (`323 KB`, `TJEP` format with SHA-256) for Phase 3 Rust loading.
 
 1. **🛡 Agent Firewall:** Clickable attack simulator (`shell.exec`, `net.exfil`, `../../secret.env`, forged Ed25519 sig, rogue WIT component), custom policy runner, and **live Approve/Kill human confirmation queue**.
 2. **⚡ Fintech Chaos Gate:** Fires real 8-event UPI/webhook storms (duplicate retries, forged receipt, over-refund via Wasmtime, undeclared `fs.delete`) with live ledger meter & Ed25519 pubkey receipt card.

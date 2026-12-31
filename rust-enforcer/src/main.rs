@@ -11,6 +11,7 @@ mod extras;
 mod jepa;
 mod play;
 mod server;
+mod traces;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use std::collections::{BTreeMap, BTreeSet};
@@ -655,6 +656,11 @@ fn main() -> ExitCode {
             let cedar = opt_flag(&args, "--cedar").map(Path::new);
             let status = enforce_action(&pk, &policy, &receipt, cedar, Path::new(flag(&args, "--log")?), flag(&args, "--cap")?, flag(&args, "--target")?, has_flag(&args, "--confirmed"))?;
             Ok(status.into())
+        })(),
+        Some("gen-traces") => (|| -> Result<String, String> {
+            let count: usize = opt_flag(&args, "--count").map(|s| s.parse::<usize>()).transpose().map_err(|e| e.to_string())?.unwrap_or(50_000);
+            let seed: u64 = opt_flag(&args, "--seed").map(|s| s.parse::<u64>()).transpose().map_err(|e| e.to_string())?.unwrap_or(42);
+            traces::generate_bst1(Path::new(flag(&args, "--out")?), count, seed)
         })(),
         Some("jepa-eval") => (|| -> Result<String, String> {
             let mut m = jepa::JepaWorldModel::trained_default();
