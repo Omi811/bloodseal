@@ -1,10 +1,12 @@
-# BloodSeal v0.7 — Unified 4-Product Proof-Carrying Runtime
+# BloodSeal v0.8 — JEPA World Model + Proof-Carrying Runtime
 
 ![BloodSeal Concept](assets/bloodseal-concept.jpg)
 
-**AI proposes. Blood proves. Wasmtime cages. Cedar permits. Rust enforces.**
+**JEPA predicts. AI proposes. Blood proves. Wasmtime cages. Cedar permits. Rust enforces.**
 
-One zero-framework Rust binary (`bloodseal-enforcer serve --port 7777`) serving an **interactive 4-product dark-obsidian command center** on `http://127.0.0.1:7777`:
+One zero-framework Rust binary (`bloodseal-enforcer serve --port 7777`) serving an **interactive dark-obsidian command center** on `http://127.0.0.1:7777`:
+
+0. **🧠 JEPA World Model (`src/jepa.rs`):** Pure-Rust structured-state **JEPA** (`Enc_θ`, EMA stop-grad `Target Enc_ξ`, action-conditioned `Pred_φ`, **VICReg variance floor** against representation collapse, and safety energy head `E_ψ`) running *in front of* BloodSeal. Predicts next latent state + intrinsic-cost risk energy, **plans top-5 adversarial probes in latent space** and fires them at the real vault, and retrains online from live `audit.jsonl` outcomes. **Never bypasses Ed25519/Cedar/Wasmtime/Rust.**
 
 1. **🛡 Agent Firewall:** Clickable attack simulator (`shell.exec`, `net.exfil`, `../../secret.env`, forged Ed25519 sig, rogue WIT component), custom policy runner, and **live Approve/Kill human confirmation queue**.
 2. **⚡ Fintech Chaos Gate:** Fires real 8-event UPI/webhook storms (duplicate retries, forged receipt, over-refund via Wasmtime, undeclared `fs.delete`) with live ledger meter & Ed25519 pubkey receipt card.

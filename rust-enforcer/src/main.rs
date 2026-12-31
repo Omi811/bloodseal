@@ -8,6 +8,7 @@
 //! - Atomic ledger writes + rollback + SHA-256 hash-chained `audit.jsonl`
 
 mod extras;
+mod jepa;
 mod play;
 mod server;
 
@@ -655,6 +656,16 @@ fn main() -> ExitCode {
             let status = enforce_action(&pk, &policy, &receipt, cedar, Path::new(flag(&args, "--log")?), flag(&args, "--cap")?, flag(&args, "--target")?, has_flag(&args, "--confirmed"))?;
             Ok(status.into())
         })(),
+        Some("jepa-eval") => (|| -> Result<String, String> {
+            let mut m = jepa::JepaWorldModel::trained_default();
+            if let Some(lp) = opt_flag(&args, "--log") { m.ingest_audit_log(Path::new(lp)); }
+            Ok(format!("JEPA_OK {}", m.metrics_json()))
+        })(),
+        Some("jepa-plan") => (|| -> Result<String, String> {
+            let m = jepa::JepaWorldModel::trained_default();
+            let probes = m.plan_attacks(60, 100, true, 0);
+            Ok(jepa::JepaWorldModel::probes_json(&probes))
+        })(),
         Some("play") => play::run_play(&args),
         Some("verify-log") => (|| -> Result<String, String> {
             let n = verify_log(Path::new(flag(&args, "--log")?))?;
@@ -665,7 +676,7 @@ fn main() -> ExitCode {
             verify_log(log_path)?;
             fs::read_to_string(log_path).map_err(|e| e.to_string())
         })(),
-        _ => Err("usage: bloodseal-enforcer <play|keygen|sign|execute|check-action|verify-log|replay> ...".into()),
+        _ => Err("usage: bloodseal-enforcer <play|jepa-eval|jepa-plan|keygen|sign|execute|check-action|verify-log|replay> ...".into()),
     };
     match res {
         Ok(msg) => { println!("{msg}"); ExitCode::SUCCESS }

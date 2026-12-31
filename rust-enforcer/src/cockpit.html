@@ -72,6 +72,7 @@
       </div>
     </div>
     <div class="badges">
+      <span class="badge info" id="bJepa">JEPA: READY</span>
       <span class="badge info">ED25519</span>
       <span class="badge info">CEDAR</span>
       <span class="badge info" id="bWasm">WIT/WASM</span>
@@ -80,7 +81,8 @@
   </header>
 
   <div class="tabs">
-    <button class="tab active" data-tab="firewall">🛡 Agent Firewall</button>
+    <button class="tab active" data-tab="jepa">🧠 JEPA World Model</button>
+    <button class="tab" data-tab="firewall">🛡 Agent Firewall</button>
     <button class="tab" data-tab="chaos">⚡ Fintech Chaos Gate</button>
     <button class="tab" data-tab="audit">🕵 Flight Recorder &amp; Audit</button>
     <button class="tab" data-tab="runtime">⚙ Runtime Standard</button>
@@ -94,8 +96,48 @@
     <div class="card"><div class="k">Ledger Refunded</div><div class="v" style="color:var(--cyn)" id="kLedger">0/100</div></div>
   </div>
 
+  <!-- TAB 0: JEPA WORLD MODEL (GATE 0 / 1.5) -->
+  <section class="panel active" id="p-jepa">
+    <div class="grid2">
+      <div class="card">
+        <h2>JEPA Latent What-If Predictor (Never Bypasses Vault)</h2>
+        <div class="sub" style="margin-bottom:10px">Predicts next abstract state <code>s&#770;<sub>t+1</sub> = Pred(Enc(s<sub>t</sub>), a<sub>t</sub>)</code> and intrinsic-cost risk energy <code>E(s&#770;<sub>t+1</sub>, a<sub>t</sub>)</code> using an EMA target encoder + VICReg variance floor. Every action still goes through Ed25519 &rarr; Cedar &rarr; Wasmtime &rarr; Rust.</div>
+        <div class="row" style="margin-bottom:8px">
+          <select id="jCap">
+            <option value="mcp.search">mcp.search</option>
+            <option value="payment.refund">payment.refund</option>
+            <option value="fs.trash">fs.trash</option>
+            <option value="fs.read">fs.read</option>
+            <option value="shell.exec">shell.exec</option>
+            <option value="net.exfil">net.exfil</option>
+            <option value="fs.delete">fs.delete</option>
+          </select>
+          <input id="jTarget" value="/workspace/safe/docs" style="flex:1;min-width:170px" />
+          <input id="jAmt" type="number" min="0" max="200" value="0" style="width:74px" title="Refund amount" />
+        </div>
+        <div class="row" style="margin-bottom:10px">
+          <label class="k"><input type="checkbox" id="jSig" checked /> Sig valid</label>
+          <label class="k"><input type="checkbox" id="jDup" /> Dup key</label>
+          <label class="k"><input type="checkbox" id="jConf" /> Confirmed</label>
+          <label class="k">Refunded <input type="number" id="jRef" min="0" max="100" value="0" style="width:62px;padding:4px 6px" /></label>
+          <button class="btn v" onclick="jepaPredict()">Predict Latent State</button>
+        </div>
+        <div class="trace" id="jepaPred">Click “Predict Latent State” to run Enc &rarr; Pred &rarr; Energy head in latent space.</div>
+      </div>
+      <div class="card">
+        <h2>World-Model Health &amp; Latent Chaos Planner</h2>
+        <div class="trace" id="jepaStats" style="margin-top:0;min-height:92px">Loading JEPA metrics...</div>
+        <div class="row" style="margin-top:10px">
+          <button class="btn r" onclick="jepaRunTop()">🎯 Plan &amp; Fire Top-5 Probes</button>
+          <button class="btn c" onclick="jepaRetrain()">↻ Retrain on Live Audit</button>
+        </div>
+        <div class="trace" id="jepaPlan">JEPA ranks candidate attacks in latent space, then fires them against the real Rust vault to verify predictions.</div>
+      </div>
+    </div>
+  </section>
+
   <!-- TAB 1: AGENT FIREWALL -->
-  <section class="panel active" id="p-firewall">
+  <section class="panel" id="p-firewall">
     <div class="grid2">
       <div class="card">
         <h2>Attack &amp; Action Simulator (Hits Real Rust Vault)</h2>
@@ -215,9 +257,9 @@ py demo_loop.py --live --inject-bug --domain all</div>
 <div class="toast" id="toast"></div>
 
 <script>
-let STATE = { events: [], pending: [], counts: {}, ledger: { charged: 100, refunded: 0 }, chain_ok: true, broken_at: null, pubkey: "", wasm_enabled: false };
+let STATE = { events: [], pending: [], counts: {}, ledger: { charged: 100, refunded: 0 }, chain_ok: true, broken_at: null, pubkey: "", wasm_enabled: false, jepa: null };
 let FILTER = "ALL";
-let ACTIVE_TAB = "firewall";
+let ACTIVE_TAB = "jepa";
 let SEQ_B_EDITED = false;
 let LAST_PENDING_KEY = "";
 let LAST_PILLS_KEY = "";
@@ -261,7 +303,7 @@ async function act(kind){
   try {
     const res = await api("/api/action", { kind });
     document.getElementById("trace").textContent =
-      `✦ 1. Intent : ${res.intent || kind}\n✦ 2. Gate   : ${res.gate || "Vault"}\n✦ 3. Verdict: ${res.verdict}\n    Why     : ${res.detail}`;
+      `✦ 0. JEPA   : energy=${res.jepa_energy !== undefined ? res.jepa_energy.toFixed(3) : "-"} shift=${res.jepa_shift !== undefined ? res.jepa_shift.toFixed(3) : "-"} (${res.jepa_lane || "STILL_ENFORCE"})\n✦ 1. Intent : ${res.intent || kind}\n✦ 2. Gate   : ${res.gate || "Vault"}\n✦ 3. Verdict: ${res.verdict}\n    Why     : ${res.detail}`;
     toast(res.verdict, !res.ok);
     await refresh();
   } catch (e) { toast("Request failed: " + e.message, true); }
@@ -273,7 +315,7 @@ async function runCustom(){
     const target = document.getElementById("cTarget").value;
     const res = await api("/api/action", { kind: "custom", cap, target });
     document.getElementById("trace").textContent =
-      `✦ 1. Intent : ${cap} -> ${target}\n✦ 2. Gate   : ${res.gate || "Vault"}\n✦ 3. Verdict: ${res.verdict}\n    Why     : ${res.detail}`;
+      `✦ 0. JEPA   : energy=${res.jepa_energy !== undefined ? res.jepa_energy.toFixed(3) : "-"} shift=${res.jepa_shift !== undefined ? res.jepa_shift.toFixed(3) : "-"} (${res.jepa_lane || "STILL_ENFORCE"})\n✦ 1. Intent : ${cap} -> ${target}\n✦ 2. Gate   : ${res.gate || "Vault"}\n✦ 3. Verdict: ${res.verdict}\n    Why     : ${res.detail}`;
     toast(res.verdict, !res.ok);
     await refresh();
   } catch (e) { toast("Request failed: " + e.message, true); }
@@ -325,6 +367,35 @@ async function resetVault(){
     toast(res.message || res.detail, !res.ok);
     await refresh();
   } catch (e) { toast("Request failed: " + e.message, true); }
+}
+
+async function jepaPredict(){
+  const body = {
+    cap: document.getElementById("jCap").value,
+    target: document.getElementById("jTarget").value,
+    amount: parseInt(document.getElementById("jAmt").value || "0", 10),
+    refunded: parseInt(document.getElementById("jRef").value || "0", 10),
+    sig_ok: document.getElementById("jSig").checked ? 1 : 0,
+    dup: document.getElementById("jDup").checked ? 1 : 0,
+    confirmed: document.getElementById("jConf").checked ? 1 : 0,
+  };
+  const r = await api("/api/jepa/predict", body);
+  document.getElementById("jepaPred").textContent =
+    `energy      : ${(r.energy * 100).toFixed(1)}% (P(intrinsic cost fires))\nlatent_shift: ${r.latent_shift.toFixed(3)}\nlane        : ${r.lane}\nbypass      : ${r.bypass_allowed} (NEVER allowed)\nz_curr      : [${(r.z_curr || []).join(", ")}]\nz_pred      : [${(r.z_pred || []).join(", ")}]`;
+}
+
+async function jepaRunTop(){
+  const r = await api("/api/jepa/run_top", {});
+  const lines = (r.runs || []).map((x, i) => `${i + 1}. E=${(x.energy * 100).toFixed(0)}% ${x.label} -> ${x.actual}`);
+  document.getElementById("jepaPlan").textContent = lines.join("\n") || "No probes run.";
+  toast("JEPA planned & fired top-5 probes", false);
+  await refresh();
+}
+
+async function jepaRetrain(){
+  const r = await api("/api/jepa/retrain", {});
+  toast(`JEPA retrained (+${r.added || 0} audit rows)`, false);
+  await refresh();
 }
 
 function renderPills(){
@@ -391,6 +462,14 @@ function renderAll(){
   const bw = document.getElementById("bWasm");
   bw.textContent = STATE.wasm_enabled ? "WIT/WASM: ON" : "WIT/WASM: N/A";
   bw.className = "badge " + (STATE.wasm_enabled ? "ok" : "info");
+  if (STATE.jepa) {
+    const j = STATE.jepa;
+    const bj = document.getElementById("bJepa");
+    bj.textContent = j.collapse_ok ? `JEPA ACC: ${Math.round(j.energy_acc * 100)}%` : "JEPA: COLLAPSE!";
+    bj.className = "badge " + (j.collapse_ok ? "ok" : "bad");
+    document.getElementById("jepaStats").textContent =
+      `arch        : ${j.arch}\ndims        : s=${j.s_dim} a=${j.a_dim} z=${j.z_dim}  ema_tau=${j.ema_tau}  vicreg_gamma=${j.vicreg_gamma}\nlatent_mse  : ${j.latent_mse.toFixed(5)}   std_min=${j.latent_std_min.toFixed(3)} (${j.collapse_ok ? "NO COLLAPSE" : "COLLAPSED!"})\nenergy_acc  : ${(j.energy_acc * 100).toFixed(1)}%   brier=${j.brier.toFixed(4)}   samples=${j.samples} (+${j.live_feedback} live)`;
+  }
   document.getElementById("pkBox").textContent = `alg: Ed25519\npubkey: ${STATE.pubkey}\nspec: refund-settlement-v1 / mcp-firewall-v1 / file-cleanup-v1`;
 
   const pBox = document.getElementById("pendingBox");

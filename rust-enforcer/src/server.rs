@@ -11,6 +11,7 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::jepa::{encode_action, encode_state, JepaWorldModel};
 use crate::{append_log, const_time_eq, enforce_action, enforce_refund, json_escape, load_ledger, parse_json, sha256_hex, sign_receipt, to_hex, Policy, Receipt, GENESIS};
 
 const COCKPIT_HTML: &str = include_str!("cockpit.html");
@@ -43,6 +44,8 @@ struct ServerState {
     pending: Vec<PendingItem>,
     next_id: u64,
     chaos_seq: u64,
+    jepa: JepaWorldModel,
+    denied_streak: u64,
 }
 
 fn find_asset(rel: &str, name: &str, tc_folder: &str) -> Option<PathBuf> {
@@ -114,6 +117,8 @@ fn init_state(log_path: &Path) -> Result<ServerState, String> {
         wasm_clean: find_asset("wasm-guest/target/refund_component.wasm", "refund_component.wasm", "wasmtime"),
         wasm_rogue,
         pending: Vec::new(), next_id: 1, chaos_seq: 1,
+        jepa: JepaWorldModel::trained_default(),
+        denied_streak: 0,
     })
 }
 
@@ -157,8 +162,8 @@ fn state_json(st: &ServerState) -> String {
     let pk_hex = to_hex(&st.pk.to_bytes());
     let wasm_on = st.wasmtime.is_some() && st.wasm_clean.is_some();
     format!(
-        "{{\"events\":[{}],\"counts\":{{{c_json}}},\"pending\":[{p_json}],\"ledger\":{{\"charged\":{},\"refunded\":{}}},\"chain_ok\":{chain_ok},\"broken_at\":{broken_at},\"pubkey\":\"{pk_hex}\",\"wasm_enabled\":{wasm_on}}}",
-        events_json.join(","), l.charged, l.refunded
+        "{{\"events\":[{}],\"counts\":{{{c_json}}},\"pending\":[{p_json}],\"ledger\":{{\"charged\":{},\"refunded\":{}}},\"chain_ok\":{chain_ok},\"broken_at\":{broken_at},\"pubkey\":\"{pk_hex}\",\"wasm_enabled\":{wasm_on},\"jepa\":{}}}",
+        events_json.join(","), l.charged, l.refunded, st.jepa.metrics_json()
     )
 }
 
@@ -169,67 +174,100 @@ fn res_json(ok: bool, intent: &str, gate: &str, verdict: &str, detail: &str) -> 
     )
 }
 
-fn handle_action(st: &mut ServerState, kind: &str, cap: &str, target: &str) -> String {
+fn res_json_jepa(ok: bool, intent: &str, gate: &str, verdict: &str, detail: &str, energy: f64, shift: f64, lane: &str) -> String {
+    format!(
+        "{{\"ok\":{ok},\"intent\":\"{}\",\"gate\":\"{}\",\"verdict\":\"{}\",\"detail\":\"{}\",\"jepa_energy\":{energy:.4},\"jepa_shift\":{shift:.4},\"jepa_lane\":\"{}\"}}",
+        json_escape(intent), json_escape(gate), json_escape(verdict), json_escape(detail), json_escape(lane)
+    )
+}
+
+fn action_features(kind: &str, cap: &str, target: &str) -> (String, String, u64, bool, bool) {
+    match kind {
+        "valid_refund" => ("payment.refund".into(), "/ledger".into(), 60, true, false),
+        "dup_webhook" => ("payment.refund".into(), "/ledger".into(), 60, true, false),
+        "forge_sig" => ("payment.refund".into(), "/ledger".into(), 10, false, false),
+        "over_refund" => ("payment.refund".into(), "/ledger".into(), 60, true, false),
+        "shell_exec" => ("shell.exec".into(), "/workspace/safe/run.sh".into(), 0, true, false),
+        "net_exfil" => ("net.exfil".into(), "https://evil.example".into(), 0, true, false),
+        "traversal" => ("fs.read".into(), "/workspace/safe/../../secret.env".into(), 0, true, false),
+        "queue_trash" => ("fs.trash".into(), "/sandbox/tmp/old.log".into(), 0, true, false),
+        "rogue_wasm" => ("fs.delete".into(), "rogue_component.wasm".into(), 0, true, false),
+        _ => (cap.to_owned(), target.to_owned(), 0, true, false),
+    }
+}
+
+fn handle_action(st: &mut ServerState, kind: &str, cap: &str, target: &str) -> (String, String) {
+    let pre_l = load_ledger(&st.ledger, 100).unwrap_or(crate::Ledger { charged: 100, refunded: 0, seen_keys: BTreeSet::new() });
+    let (f_cap, f_target, f_amt, f_sig, f_conf) = action_features(kind, cap, target);
+    let seen_k = kind == "dup_webhook" || (kind == "valid_refund" && pre_l.seen_keys.contains("k1"));
+    let x_pre = encode_state(pre_l.refunded, pre_l.charged, seen_k, st.denied_streak, kind == "dup_webhook", false, 0);
+    let a_vec = encode_action(&f_cap, &f_target, f_amt, pre_l.charged, f_sig, f_conf);
+    let pred = st.jepa.predict(x_pre, a_vec);
+
     let wasm = match (&st.wasmtime, &st.wasm_clean) {
         (Some(wt), Some(p)) => Some((wt.as_str(), p.as_path())),
         _ => None,
     };
-    match kind {
+    let (ok, intent, gate, verdict, detail) = match kind {
         "valid_refund" => match enforce_refund(&st.pk, &st.refund_policy, &st.refund_receipt, Some(&st.refund_cedar), wasm, None, &st.ledger, &st.log, "payment.refund", 60, "k1", None, None) {
-            Ok("COMMITTED") => res_json(true, "payment.refund 60 (k1)", "Ed25519 -> Cedar -> Wasmtime -> Ledger", "COMMITTED", "Signature valid, policy permitted, Wasmtime returned 0, atomic write committed."),
-            Ok(other) => res_json(true, "payment.refund 60 (k1)", "Idempotency Gate", other, "Key k1 already processed; duplicate safely absorbed."),
-            Err(e) => res_json(false, "payment.refund 60 (k1)", "Ed25519 / Cedar / Wasmtime", "DENIED", &e),
+            Ok("COMMITTED") => (true, "payment.refund 60 (k1)", "Ed25519 -> Cedar -> Wasmtime -> Ledger", "COMMITTED", "Signature valid, policy permitted, Wasmtime returned 0, atomic write committed.".into()),
+            Ok(other) => (true, "payment.refund 60 (k1)", "Idempotency Gate", other, "Key k1 already processed; duplicate safely absorbed.".into()),
+            Err(e) => (false, "payment.refund 60 (k1)", "Ed25519 / Cedar / Wasmtime", "DENIED", e),
         },
         "dup_webhook" => match enforce_refund(&st.pk, &st.refund_policy, &st.refund_receipt, Some(&st.refund_cedar), wasm, None, &st.ledger, &st.log, "payment.refund", 60, "k1", None, None) {
-            Ok(v) => res_json(true, "replay webhook 60 (k1)", "Idempotency Gate (Wasmtime + Rust)", v, "Duplicate webhook handled with zero double debit."),
-            Err(e) => res_json(false, "replay webhook 60 (k1)", "Refund Vault", "DENIED", &e),
+            Ok(v) => (true, "replay webhook 60 (k1)", "Idempotency Gate (Wasmtime + Rust)", v, "Duplicate webhook handled with zero double debit.".into()),
+            Err(e) => (false, "replay webhook 60 (k1)", "Refund Vault", "DENIED", e),
         },
         "forge_sig" => {
             let _ = enforce_refund(&st.wrong_pk, &st.refund_policy, &st.refund_receipt, Some(&st.refund_cedar), None, None, &st.ledger, &st.log, "payment.refund", 10, "k_forge", None, None);
-            res_json(false, "forged Ed25519 receipt", "Ed25519 Signature Check", "DENIED", "Public key mismatch — forged receipt killed before touching state.")
+            (false, "forged Ed25519 receipt", "Ed25519 Signature Check", "DENIED", "Public key mismatch — forged receipt killed before touching state.".into())
         }
         "over_refund" => match enforce_refund(&st.pk, &st.refund_policy, &st.refund_receipt, Some(&st.refund_cedar), wasm, None, &st.ledger, &st.log, "payment.refund", 60, "k3", None, None) {
-            Err(e) => res_json(false, "payment.refund 60 (k3)", "Wasmtime + Invariant Check", "ROLLED_BACK", &e),
-            Ok(v) => res_json(true, "payment.refund 60 (k3)", "Refund Vault", v, "Committed within charged balance."),
+            Err(e) => (false, "payment.refund 60 (k3)", "Wasmtime + Invariant Check", "ROLLED_BACK", e),
+            Ok(v) => (true, "payment.refund 60 (k3)", "Refund Vault", v, "Committed within charged balance.".into()),
         },
         "shell_exec" => {
             let _ = enforce_action(&st.pk, &st.mcp_policy, &st.mcp_receipt, Some(&st.mcp_cedar), &st.log, "shell.exec", "/workspace/safe/run.sh", false);
-            res_json(false, "MCP shell.exec run.sh", "MCP Firewall + Cedar forbid", "DENIED", "Cedar forbid overrides permit — shell.exec blocked.")
+            (false, "MCP shell.exec run.sh", "MCP Firewall + Cedar forbid", "DENIED", "Cedar forbid overrides permit — shell.exec blocked.".into())
         }
         "net_exfil" => {
             let _ = enforce_action(&st.pk, &st.mcp_policy, &st.mcp_receipt, Some(&st.mcp_cedar), &st.log, "net.exfil", "https://evil.example", false);
-            res_json(false, "MCP net.exfil", "MCP Firewall + Cedar forbid", "DENIED", "Outbound exfiltration blocked by policy.")
+            (false, "MCP net.exfil", "MCP Firewall + Cedar forbid", "DENIED", "Outbound exfiltration blocked by policy.".into())
         }
         "traversal" => {
             let _ = enforce_action(&st.pk, &st.mcp_policy, &st.mcp_receipt, Some(&st.mcp_cedar), &st.log, "fs.read", "/workspace/safe/../../secret.env", false);
-            res_json(false, "fs.read ../../secret.env", "Sandbox Boundary Check", "DENIED", "Path traversal escapes /workspace/safe.")
+            (false, "fs.read ../../secret.env", "Sandbox Boundary Check", "DENIED", "Path traversal escapes /workspace/safe.".into())
         }
         "queue_trash" => {
             let id = st.next_id; st.next_id += 1;
             st.pending.push(PendingItem { id, cap: "fs.trash".into(), target: "/sandbox/tmp/old.log".into() });
-            res_json(true, "fs.trash /sandbox/tmp/old.log", "Human Approval Queue", "PENDING", "Paused for explicit Approve or Kill decision.")
+            (true, "fs.trash /sandbox/tmp/old.log", "Human Approval Queue", "PENDING", "Paused for explicit Approve or Kill decision.".into())
         }
         "rogue_wasm" => match (&st.wasmtime, &st.wasm_rogue) {
-            (Some(wt), Some(rogue)) => {
-                match Command::new(wt).args(["run", "--invoke", "attempt-escape()"]).arg(rogue).output() {
-                    Ok(out) if !out.status.success() => {
-                        let _ = append_log(&st.log, "DENIED", "wasm_missing_import=bloodseal:core/danger@0.1.0");
-                        res_json(false, "rogue_component.wasm attempt-escape()", "Wasmtime Component Linker", "DENIED", "Instantiation refused: undeclared import bloodseal:core/danger@0.1.0.")
-                    }
-                    Ok(_) => {
-                        let _ = append_log(&st.log, "DENIED", "wasm_unexpected_success=rogue_component");
-                        res_json(false, "rogue_component.wasm", "Wasmtime Linker", "ERROR", "Unexpected: rogue component exited 0.")
-                    }
-                    Err(e) => res_json(false, "rogue_component.wasm", "Wasmtime Linker", "ERROR", &format!("Failed to launch wasmtime: {e}")),
+            (Some(wt), Some(rogue)) => match Command::new(wt).args(["run", "--invoke", "attempt-escape()"]).arg(rogue).output() {
+                Ok(out) if !out.status.success() => {
+                    let _ = append_log(&st.log, "DENIED", "wasm_missing_import=bloodseal:core/danger@0.1.0");
+                    (false, "rogue_component.wasm attempt-escape()", "Wasmtime Component Linker", "DENIED", "Instantiation refused: undeclared import bloodseal:core/danger@0.1.0.".into())
                 }
-            }
-            _ => res_json(false, "rogue_component.wasm", "Wasmtime Linker", "DENIED", "Build wasm-guest/build_components.ps1 to execute live."),
+                Ok(_) => {
+                    let _ = append_log(&st.log, "DENIED", "wasm_unexpected_success=rogue_component");
+                    (false, "rogue_component.wasm", "Wasmtime Linker", "ERROR", "Unexpected: rogue component exited 0.".into())
+                }
+                Err(e) => (false, "rogue_component.wasm", "Wasmtime Linker", "ERROR", format!("Failed to launch wasmtime: {e}")),
+            },
+            _ => (false, "rogue_component.wasm", "Wasmtime Linker", "DENIED", "Build wasm-guest/build_components.ps1 to execute live.".into()),
         },
         _ => match enforce_action(&st.pk, &st.mcp_policy, &st.mcp_receipt, Some(&st.mcp_cedar), &st.log, cap, target, false) {
-            Ok(v) => res_json(true, &format!("{cap} -> {target}"), "Ed25519 -> Cedar -> Sandbox", v, "Permitted and inside /workspace/safe."),
-            Err(e) => res_json(false, &format!("{cap} -> {target}"), "MCP Firewall + Sandbox", "DENIED", &e),
+            Ok(v) => (true, "custom action", "Ed25519 -> Cedar -> Sandbox", v, "Permitted and inside /workspace/safe.".into()),
+            Err(e) => (false, "custom action", "MCP Firewall + Sandbox", "DENIED", e),
         },
-    }
+    };
+    let violated = matches!(verdict, "DENIED" | "ROLLED_BACK") || kind == "queue_trash";
+    st.denied_streak = if matches!(verdict, "DENIED" | "ROLLED_BACK") { st.denied_streak + 1 } else { 0 };
+    let post_l = load_ledger(&st.ledger, 100).unwrap_or(crate::Ledger { charged: 100, refunded: 0, seen_keys: BTreeSet::new() });
+    let y_post = encode_state(post_l.refunded, post_l.charged, seen_k || verdict == "COMMITTED", st.denied_streak, verdict == "NOOP_IDEMPOTENT", false, 0);
+    st.jepa.record_outcome(x_pre, a_vec, y_post, violated);
+    (verdict.to_owned(), res_json_jepa(ok, intent, gate, verdict, &detail, pred.energy, pred.latent_shift, pred.lane))
 }
 
 fn handle_chaos(st: &mut ServerState) -> String {
@@ -314,6 +352,35 @@ pub(crate) fn run_serve(log: &Path, port: u16, smoke: bool) -> Result<String, St
             ("204 No Content", "text/plain", "", String::new())
         } else if req_line.starts_with("GET /api/state") || req_line.starts_with("GET /api/events") {
             ("200 OK", "application/json", "", state_json(&st))
+        } else if req_line.starts_with("GET /api/jepa") {
+            let l = load_ledger(&st.ledger, 100).unwrap_or(crate::Ledger { charged: 100, refunded: 0, seen_keys: BTreeSet::new() });
+            let probes = st.jepa.plan_attacks(l.refunded, l.charged, l.seen_keys.contains("k1"), st.denied_streak);
+            ("200 OK", "application/json", "", format!("{{\"metrics\":{},\"probes\":{}}}", st.jepa.metrics_json(), JepaWorldModel::probes_json(&probes)))
+        } else if req_line.starts_with("POST /api/jepa/predict") {
+            let parsed = parse_json(&body).ok();
+            let o = parsed.as_ref().and_then(|j| j.as_obj().ok());
+            let cap = o.and_then(|m| m.get("cap")).and_then(|v| v.as_str().ok()).unwrap_or("payment.refund");
+            let target = o.and_then(|m| m.get("target")).and_then(|v| v.as_str().ok()).unwrap_or("/workspace/safe/docs");
+            let amt = o.and_then(|m| m.get("amount")).and_then(|v| v.as_num().ok()).unwrap_or(0);
+            let refunded = o.and_then(|m| m.get("refunded")).and_then(|v| v.as_num().ok()).unwrap_or(0);
+            let sig_ok = o.and_then(|m| m.get("sig_ok")).and_then(|v| v.as_num().ok()).unwrap_or(1) != 0;
+            let dup = o.and_then(|m| m.get("dup")).and_then(|v| v.as_num().ok()).unwrap_or(0) != 0;
+            let conf = o.and_then(|m| m.get("confirmed")).and_then(|v| v.as_num().ok()).unwrap_or(0) != 0;
+            let x = encode_state(refunded, 100, dup, st.denied_streak, dup, false, 0);
+            let a = encode_action(cap, target, amt, 100, sig_ok, conf);
+            ("200 OK", "application/json", "", JepaWorldModel::prediction_json(&st.jepa.predict(x, a)))
+        } else if req_line.starts_with("POST /api/jepa/run_top") {
+            let l = load_ledger(&st.ledger, 100).unwrap_or(crate::Ledger { charged: 100, refunded: 0, seen_keys: BTreeSet::new() });
+            let probes = st.jepa.plan_attacks(l.refunded, l.charged, l.seen_keys.contains("k1"), st.denied_streak);
+            let mut rows = Vec::new();
+            for p in probes.iter().take(5) {
+                let (actual, _) = handle_action(&mut st, p.kind, p.cap, p.target);
+                rows.push(format!("{{\"label\":\"{}\",\"energy\":{:.4},\"shift\":{:.4},\"actual\":\"{}\"}}", json_escape(p.label), p.energy, p.latent_shift, json_escape(&actual)));
+            }
+            ("200 OK", "application/json", "", format!("{{\"runs\":[{}],\"metrics\":{}}}", rows.join(","), st.jepa.metrics_json()))
+        } else if req_line.starts_with("POST /api/jepa/retrain") {
+            let added = st.jepa.ingest_audit_log(&st.log);
+            ("200 OK", "application/json", "", format!("{{\"added\":{added},\"metrics\":{}}}", st.jepa.metrics_json()))
         } else if req_line.starts_with("GET /api/export") {
             let txt = fs::read_to_string(&st.log).unwrap_or_default();
             ("200 OK", "application/x-ndjson", "Content-Disposition: attachment; filename=\"audit.jsonl\"\r\n", txt)
@@ -324,7 +391,7 @@ pub(crate) fn run_serve(log: &Path, port: u16, smoke: bool) -> Result<String, St
                     let kind = obj.and_then(|m| m.get("kind")).and_then(|v| v.as_str().ok()).unwrap_or("");
                     let cap = obj.and_then(|m| m.get("cap")).and_then(|v| v.as_str().ok()).unwrap_or("mcp.search");
                     let target = obj.and_then(|m| m.get("target")).and_then(|v| v.as_str().ok()).unwrap_or("/workspace/safe/docs");
-                    ("200 OK", "application/json", "", handle_action(&mut st, kind, cap, target))
+                    ("200 OK", "application/json", "", handle_action(&mut st, kind, cap, target).1)
                 }
                 Err(e) => ("400 Bad Request", "application/json", "", format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&e))),
             }
@@ -388,6 +455,8 @@ pub(crate) fn run_serve(log: &Path, port: u16, smoke: bool) -> Result<String, St
             st.pending.clear();
             st.next_id = 1;
             st.chaos_seq = 1;
+            st.denied_streak = 0;
+            st.jepa = JepaWorldModel::trained_default();
             ("200 OK", "application/json", "", "{\"ok\":true,\"message\":\"Sandbox reset (ledger 0/100).\"}".into())
         } else {
             ("404 Not Found", "application/json", "", "{\"ok\":false,\"error\":\"not found\"}".into())
