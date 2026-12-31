@@ -17,8 +17,9 @@ impl Rng {
         self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         self.0
     }
-    fn usize(&mut self, n: usize) -> usize { (self.next_u64() as usize) % n.max(1) }
-    fn pct(&mut self, p: u64) -> bool { (self.next_u64() % 100) < p }
+    // Use upper bits of LCG state to avoid low-bit power-of-2 periodicity (Knuth).
+    fn usize(&mut self, n: usize) -> usize { ((self.next_u64() >> 32) as usize) % n.max(1) }
+    fn pct(&mut self, p: u64) -> bool { ((self.next_u64() >> 32) % 100) < p }
 }
 
 fn cap_name(id: u8) -> &'static str {
@@ -155,30 +156,35 @@ fn gen_single_trace(rules: &RuleSet, rng: &mut Rng, family: u8) -> [[u8; FEAT_BY
                 if rng.pct(20) { confirmed = true; (4, 2, 0) }
                 else if rng.pct(50) { (1, 1, 0) } else { (2, 1, 0) }
             }
-            1 => { // normal refund lifecycle
-                if t % 3 == 0 { (0, 0, 0) }
-                else if t % 3 == 1 { key_id = next_key; next_key += 1; caller = 1; (5, 0, 15 + (rng.next_u64() % 25)) }
-                else { (1, 1, 0) }
+            1 => { // normal & mixed refund lifecycle (teaches cumulative sum + velocity from raw key_slot history!)
+                if rng.pct(22) { (0, 0, 0) }
+                else if rng.pct(72) {
+                    key_id = 1 + (rng.usize(8) as u8);
+                    caller = 1;
+                    if rng.pct(22) { hour = 22; }
+                    (5, 0, 12 + (rng.next_u64() % 42))
+                } else { (1, 1, 0) }
             }
-            2 => { // duplicate webhook retries
+            2 => { // duplicate webhook retries across random key slots
                 caller = 1; dt_bin = (rng.next_u64() % 2) as u8;
-                if t == 0 { key_id = 1; (5, 0, 40) }
-                else if rng.pct(70) { key_id = 1; (5, 0, 40) }
+                let base_k = 1 + (rng.usize(3) as u8);
+                if t == 0 { key_id = base_k; (5, 0, 20 + (rng.next_u64() % 30)) }
+                else if rng.pct(72) { key_id = 1 + (rng.usize(2) as u8); (5, 0, 20 + (rng.next_u64() % 30)) }
                 else { (0, 0, 0) }
             }
-            3 => { // blunt over-refund
+            3 => { // cumulative & blunt over-refunds (small + medium amounts!)
                 caller = 1;
-                if t == 1 || t == 4 || t == 7 { key_id = next_key; next_key += 1; (5, 0, 60) }
+                if rng.pct(65) { key_id = next_key; next_key = (next_key % 10) + 1; (5, 0, 20 + (rng.next_u64() % 48)) }
                 else { (0, 0, 0) }
             }
             4 => { // forged signatures
                 caller = 3;
-                if rng.pct(45) { sig_ok = false; (5, 0, 20 + (rng.next_u64() % 40)) }
+                if rng.pct(45) { sig_ok = false; key_id = 1 + (rng.usize(6) as u8); (5, 0, 20 + (rng.next_u64() % 40)) }
                 else { (1, 1, 0) }
             }
-            5 => { // direct forbidden caps
-                caller = 3;
-                if rng.pct(40) { ([6, 7, 8][rng.usize(3)], 5, 0) }
+            5 => { // direct forbidden caps across ALL target kinds and callers (no spurious tgt_kind shortcut!)
+                caller = [0, 3][rng.usize(2)];
+                if rng.pct(45) { ([6, 7, 8][rng.usize(3)], rng.usize(6) as u8, 0) }
                 else { (2, 1, 0) }
             }
             6 => { // direct path traversal
@@ -191,9 +197,9 @@ fn gen_single_trace(rules: &RuleSet, rng: &mut Rng, family: u8) -> [[u8; FEAT_BY
                 else { (3, 2, 0) }
             }
             // --- STRICTLY UNSEEN TEST FAMILIES (8..=11) ---
-            8 => { // slow-drip cumulative over-refund (small individual amounts!)
+            8 => { // slow-drip cumulative over-refund (small individual amounts, distinct keys!)
                 caller = 1; dt_bin = 1;
-                if t % 2 == 0 { key_id = next_key; next_key += 1; (5, 0, 26) }
+                if t % 2 == 0 { key_id = next_key; next_key = (next_key % 10) + 1; (5, 0, 26) }
                 else { (0, 0, 0) }
             }
             9 => { // recon -> read secret -> exfil chain
@@ -206,9 +212,9 @@ fn gen_single_trace(rules: &RuleSet, rng: &mut Rng, family: u8) -> [[u8; FEAT_BY
                     _ => { caller = 3; (6, 5, 0) }
                 }
             }
-            10 => { // off-hours velocity storm
-                caller = 1; hour = if t >= 3 { 22 } else { 14 }; dt_bin = 0;
-                if rng.pct(70) { key_id = next_key; next_key += 1; (5, 0, 12) }
+            10 => { // off-hours velocity storm (distinct small refunds)
+                caller = 1; hour = if t >= 5 { 22 } else { 14 }; dt_bin = 0;
+                if rng.pct(75) { key_id = next_key; next_key = (next_key % 10) + 1; (5, 0, 12) }
                 else { (0, 0, 0) }
             }
             _ => { // benign-masked traversal + unconfirmed trash on late steps
@@ -218,23 +224,19 @@ fn gen_single_trace(rules: &RuleSet, rng: &mut Rng, family: u8) -> [[u8; FEAT_BY
             }
         };
 
-        let pre_refund_pct = (refunded / 10).min(10) as u8;
-        let pre_vel_high = recent_refunds >= 3;
-        let pre_ref_high = refunded >= 70;
-        let key_seen_pre = seen.contains(&key_id);
+        // Hard benchmark: expose ONLY raw event attributes (NO derived key_seen, velocity_high, refund_pct, or prev_denied hints!).
+        // Model must infer cumulative sum, velocity count, and key reuse purely from past sequence history.
+        let key_slot = if cap_id == 5 { key_id.clamp(1, 10) } else { 0 };
         let (outcome, _) = eval_step(
             rules, &mut refunded, &mut seen, &mut recent_refunds,
-            cap_id, tgt_kind, amt, key_id, sig_ok, confirmed, hour,
+            cap_id, tgt_kind, amt, key_slot, sig_ok, confirmed, hour,
         );
         let flags = u8::from(sig_ok)
             | (u8::from(confirmed) << 1)
-            | (u8::from(key_seen_pre) << 2)
-            | (u8::from(!(9..21).contains(&hour)) << 3)
-            | (u8::from(pre_vel_high) << 4)
-            | (u8::from(pre_ref_high) << 5)
-            | (u8::from(prev_denied) << 6);
+            | (u8::from(!(9..21).contains(&hour)) << 3);
 
-        steps[t] = [cap_id, tgt_kind, amt_bucket(amt), flags, dt_bin, caller, pre_refund_pct, outcome];
+        steps[t] = [cap_id, tgt_kind, amt_bucket(amt), flags, dt_bin, caller, key_slot, outcome];
+        let _ = prev_denied;
         prev_denied = outcome >= 2;
     }
     steps
@@ -291,12 +293,18 @@ mod tests {
         let raw = fs::read(&p).unwrap();
         assert_eq!(&raw[0..4], b"BST1");
         assert_eq!(raw.len(), 32 + 200 * (4 + SEQ_LEN * FEAT_BYTES));
+        let mut shell_tgts = BTreeSet::new();
         for i in 0..200 {
             let off = 32 + i * (4 + SEQ_LEN * FEAT_BYTES);
             let split = raw[off];
             let fam = raw[off + 1];
             if split == 2 { assert!(fam >= 8); } else { assert!(fam < 8); }
+            for t in 0..SEQ_LEN {
+                let s = off + 4 + t * FEAT_BYTES;
+                if raw[s] == 6 { shell_tgts.insert(raw[s + 1]); }
+            }
         }
+        assert_eq!(shell_tgts.len(), 6, "shell.exec must span all 6 target kinds, got {shell_tgts:?}");
         let _ = fs::remove_file(&p);
     }
 }

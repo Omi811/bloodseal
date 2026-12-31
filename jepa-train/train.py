@@ -14,6 +14,7 @@ Usage (local CPU or Colab/Kaggle T4 GPU):
 """
 import argparse
 import hashlib
+import json
 import math
 import struct
 import time
@@ -257,6 +258,7 @@ def main():
     ap.add_argument("--z-dim", type=int, default=32)
     ap.add_argument("--lr", type=float, default=3e-3)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--parity-out", default="")
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
@@ -342,6 +344,20 @@ def main():
         model.load_state_dict(best_state)
     te = eval_jepa(model, te_s, te_f, device)
     nbytes = export_tjep(model, args.out)
+    if args.parity_out:
+        sample = te_s[:1]
+        model.eval()
+        with torch.no_grad():
+            cc, fc, oc = [x.to(device) for x in split_features(sample, True)]
+            ca, fa, o0 = [x.to(device) for x in split_features(sample, False)]
+            z_all = model.ctx_enc(cc, fc, oc)
+            a_all = model.act_emb(ca, fa, o0)
+            he = model.hor_emb(torch.zeros((1, SEQ_LEN - 1), dtype=torch.long, device=device))
+            zh = model.pred(torch.cat([z_all[:, :-1, :], a_all[:, 1:, :], he], dim=-1))
+            probs = torch.sigmoid(model.energy(torch.cat([zh, a_all[:, 1:, :], he], dim=-1)).squeeze(-1))[0].cpu().tolist()
+        with open(args.parity_out, "w") as pf:
+            json.dump({"steps": sample[0].tolist(), "probs_h1": [round(float(x), 7) for x in probs]}, pf)
+        print(f"PARITY_SAVED {args.parity_out}")
     print(f"[Trace-JEPA] params={n_params} unseen AUROC={te['auroc']:.4f} Prec@15%={te['prec_15']:.4f} Recall@15%={te['recall_15']:.4f} (pos_rate={te['pos_rate']:.2f}) Brier={te['brier']:.4f} ECE={te['ece']:.4f} eff_rank={te['eff_rank']:.1f}/{args.z_dim}")
     print(f"[Unseen family AUROC] {te['fam_auc']}")
     print(f"EXPORTED {args.out} ({nbytes / 1024:.1f} KB) in {time.time() - t0:.1f}s")

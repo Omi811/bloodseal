@@ -11,6 +11,7 @@ mod extras;
 mod jepa;
 mod play;
 mod server;
+mod tjep;
 mod traces;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
@@ -33,7 +34,7 @@ const K: [u32; 64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
-fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+pub(crate) fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     let mut h: [u32; 8] = [
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
         0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
@@ -661,6 +662,27 @@ fn main() -> ExitCode {
             let count: usize = opt_flag(&args, "--count").map(|s| s.parse::<usize>()).transpose().map_err(|e| e.to_string())?.unwrap_or(50_000);
             let seed: u64 = opt_flag(&args, "--seed").map(|s| s.parse::<u64>()).transpose().map_err(|e| e.to_string())?.unwrap_or(42);
             traces::generate_bst1(Path::new(flag(&args, "--out")?), count, seed)
+        })(),
+        Some("tjep-bench") => (|| -> Result<String, String> {
+            let m = tjep::TjepModel::load(Path::new(flag(&args, "--model")?))?;
+            let us = m.benchmark_us(200);
+            let mut extra = String::new();
+            if let Some(pp) = opt_flag(&args, "--parity") {
+                let raw = fs::read_to_string(pp).map_err(|e| e.to_string())?;
+                // Simple bracket scan so we don't widen main::Json for f32 arrays.
+                let s_idx = raw.find("\"steps\":").ok_or("missing steps")? + 8;
+                let p_idx = raw.find("\"probs_h1\":").ok_or("missing probs_h1")? + 11;
+                let s_part = &raw[s_idx..p_idx];
+                let nums: Vec<u8> = s_part.split(|c: char| !c.is_ascii_digit()).filter(|t| !t.is_empty()).filter_map(|t| t.parse::<u8>().ok()).collect();
+                let mut steps = Vec::new();
+                for ch in nums.chunks_exact(8) { steps.push([ch[0], ch[1], ch[2], ch[3], ch[4], ch[5], ch[6], ch[7]]); }
+                let py_probs: Vec<f32> = raw[p_idx..].trim_matches(|c: char| !c.is_ascii_digit() && c != '.' && c != ',').split(',').filter(|t| !t.is_empty()).filter_map(|t| t.trim().parse::<f32>().ok()).collect();
+                let rs_probs = m.eval_h1(&steps);
+                let max_err = py_probs.iter().zip(rs_probs.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                if max_err > 1e-4 { return Err(format!("PARITY_FAIL max_abs_err={max_err:.7}")); }
+                extra = format!(" max_abs_err={max_err:.7}");
+            }
+            Ok(format!("TJEP_BENCH_OK params={} d={} z={} avg_us={us:.1}{extra}", m.params, m.d_model, m.z_dim))
         })(),
         Some("jepa-eval") => (|| -> Result<String, String> {
             let mut m = jepa::JepaWorldModel::trained_default();

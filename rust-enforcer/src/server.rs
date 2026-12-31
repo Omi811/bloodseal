@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::jepa::{encode_action, encode_state, JepaWorldModel};
+use crate::tjep::TjepModel;
 use crate::{append_log, const_time_eq, enforce_action, enforce_refund, json_escape, load_ledger, parse_json, sha256_hex, sign_receipt, to_hex, Policy, Receipt, GENESIS};
 
 const COCKPIT_HTML: &str = include_str!("cockpit.html");
@@ -45,6 +46,9 @@ struct ServerState {
     next_id: u64,
     chaos_seq: u64,
     jepa: JepaWorldModel,
+    tjep: Option<TjepModel>,
+    tjep_us: f64,
+    tjep_hist: Vec<[u8; 8]>,
     denied_streak: u64,
 }
 
@@ -106,6 +110,8 @@ fn init_state(log_path: &Path) -> Result<ServerState, String> {
     let clean_policy = Policy { spec: "file-cleanup-v1".into(), initial_charged: 0, max_amount: 0, allowed_caps: c_caps.clone(), forbidden_caps: ["shell.exec", "fs.delete"].into_iter().map(str::to_owned).collect(), sandbox_root: Some("/sandbox/tmp".into()) };
 
     let wasm_rogue = find_asset("wasm-guest/target/rogue_component.wasm", "rogue_component.wasm", "wasmtime");
+    let tjep = find_asset("run_out/trace_jepa.bin", "trace_jepa.bin", "wasmtime").and_then(|p| TjepModel::load(&p).ok());
+    let tjep_us = tjep.as_ref().map(|m| m.benchmark_us(40)).unwrap_or(0.0);
 
     Ok(ServerState {
         refund_receipt: sign_receipt(&sk, &refund_policy.spec, "PROVED", 9, 100, &r_caps),
@@ -118,8 +124,29 @@ fn init_state(log_path: &Path) -> Result<ServerState, String> {
         wasm_rogue,
         pending: Vec::new(), next_id: 1, chaos_seq: 1,
         jepa: JepaWorldModel::trained_default(),
+        tjep,
+        tjep_us,
+        tjep_hist: Vec::new(),
         denied_streak: 0,
     })
+}
+
+fn tjep_event_step(cap: &str, target: &str, amt: u64, sig_ok: bool, confirmed: bool, key_slot: u8, outcome: u8) -> [u8; 8] {
+    let cap_id = match cap {
+        "ledger.read" => 0, "mcp.search" => 1, "fs.read" => 2, "fs.scan" => 3,
+        "fs.trash" => 4, "payment.refund" => 5, "shell.exec" => 6, "net.exfil" => 7,
+        "fs.delete" => 8, _ => 9,
+    };
+    let tgt_kind = if target.contains("..") { 3 }
+        else if target.contains("secret.env") { 4 }
+        else if target.starts_with("http") { 5 }
+        else if target.contains("tmp") { 2 }
+        else if cap == "payment.refund" || cap == "ledger.read" { 0 }
+        else { 1 };
+    let amt_b = match amt { 0 => 0, 1..=15 => 1, 16..=30 => 2, 31..=50 => 3, 51..=75 => 4, 76..=100 => 5, 101..=150 => 6, _ => 7 };
+    let flags = u8::from(sig_ok) | (u8::from(confirmed) << 1);
+    let caller = if !sig_ok || cap_id >= 6 || tgt_kind >= 3 { 3 } else if cap_id == 5 { 1 } else { 0 };
+    [cap_id, tgt_kind, amt_b, flags, 2, caller, if cap_id == 5 { key_slot.clamp(1, 10) } else { 0 }, outcome]
 }
 
 fn state_json(st: &ServerState) -> String {
@@ -161,8 +188,12 @@ fn state_json(st: &ServerState) -> String {
     let l = load_ledger(&st.ledger, 100).unwrap_or(crate::Ledger { charged: 100, refunded: 0, seen_keys: BTreeSet::new() });
     let pk_hex = to_hex(&st.pk.to_bytes());
     let wasm_on = st.wasmtime.is_some() && st.wasm_clean.is_some();
+    let tjep_info = match &st.tjep {
+        Some(m) => format!("{{\"loaded\":true,\"params\":{},\"d\":{},\"z\":{},\"avg_us\":{:.1}}}", m.params, m.d_model, m.z_dim, st.tjep_us),
+        None => "{\"loaded\":false}".into(),
+    };
     format!(
-        "{{\"events\":[{}],\"counts\":{{{c_json}}},\"pending\":[{p_json}],\"ledger\":{{\"charged\":{},\"refunded\":{}}},\"chain_ok\":{chain_ok},\"broken_at\":{broken_at},\"pubkey\":\"{pk_hex}\",\"wasm_enabled\":{wasm_on},\"jepa\":{}}}",
+        "{{\"events\":[{}],\"counts\":{{{c_json}}},\"pending\":[{p_json}],\"ledger\":{{\"charged\":{},\"refunded\":{}}},\"chain_ok\":{chain_ok},\"broken_at\":{broken_at},\"pubkey\":\"{pk_hex}\",\"wasm_enabled\":{wasm_on},\"jepa\":{},\"tjep\":{tjep_info}}}",
         events_json.join(","), l.charged, l.refunded, st.jepa.metrics_json()
     )
 }
@@ -202,7 +233,15 @@ fn handle_action(st: &mut ServerState, kind: &str, cap: &str, target: &str) -> (
     let seen_k = kind == "dup_webhook" || (kind == "valid_refund" && pre_l.seen_keys.contains("k1"));
     let x_pre = encode_state(pre_l.refunded, pre_l.charged, seen_k, st.denied_streak, kind == "dup_webhook", false, 0);
     let a_vec = encode_action(&f_cap, &f_target, f_amt, pre_l.charged, f_sig, f_conf);
-    let pred = st.jepa.predict(x_pre, a_vec);
+    let mut pred = st.jepa.predict(x_pre, a_vec);
+    let key_slot = if kind == "over_refund" { 3 } else { 1 };
+    let cand_step = tjep_event_step(&f_cap, &f_target, f_amt, f_sig, f_conf, key_slot, 0);
+    if let Some(tm) = &st.tjep {
+        let (e, sh) = tm.score_next(&st.tjep_hist, cand_step);
+        pred.energy = e as f64;
+        pred.latent_shift = sh as f64;
+        pred.lane = if e >= 0.72 { "TJEP LIKELY_BLOCK -> STILL_ENFORCE" } else if e >= 0.35 { "TJEP DEEP_CHECK -> STILL_ENFORCE" } else { "TJEP LOW_RISK -> STILL_ENFORCE" };
+    }
 
     let wasm = match (&st.wasmtime, &st.wasm_clean) {
         (Some(wt), Some(p)) => Some((wt.as_str(), p.as_path())),
@@ -267,6 +306,10 @@ fn handle_action(st: &mut ServerState, kind: &str, cap: &str, target: &str) -> (
     let post_l = load_ledger(&st.ledger, 100).unwrap_or(crate::Ledger { charged: 100, refunded: 0, seen_keys: BTreeSet::new() });
     let y_post = encode_state(post_l.refunded, post_l.charged, seen_k || verdict == "COMMITTED", st.denied_streak, verdict == "NOOP_IDEMPOTENT", false, 0);
     st.jepa.record_outcome(x_pre, a_vec, y_post, violated);
+    let out_code = match verdict { "COMMITTED" | "ALLOWED" => 0, "NOOP_IDEMPOTENT" => 1, "ROLLED_BACK" => 3, _ => 2 };
+    let mut fin_step = cand_step; fin_step[7] = out_code;
+    st.tjep_hist.push(fin_step);
+    if st.tjep_hist.len() > 11 { st.tjep_hist.remove(0); }
     (verdict.to_owned(), res_json_jepa(ok, intent, gate, verdict, &detail, pred.energy, pred.latent_shift, pred.lane))
 }
 
@@ -368,7 +411,16 @@ pub(crate) fn run_serve(log: &Path, port: u16, smoke: bool) -> Result<String, St
             let conf = o.and_then(|m| m.get("confirmed")).and_then(|v| v.as_num().ok()).unwrap_or(0) != 0;
             let x = encode_state(refunded, 100, dup, st.denied_streak, dup, false, 0);
             let a = encode_action(cap, target, amt, 100, sig_ok, conf);
-            ("200 OK", "application/json", "", JepaWorldModel::prediction_json(&st.jepa.predict(x, a)))
+            let mut p = st.jepa.predict(x, a);
+            if let Some(tm) = &st.tjep {
+                let mut hist = st.tjep_hist.clone();
+                if dup { hist.push(tjep_event_step("payment.refund", "/ledger", amt.max(10), true, false, 1, 0)); }
+                let (e, sh) = tm.score_next(&hist, tjep_event_step(cap, target, amt, sig_ok, conf, if dup { 1 } else { 2 }, 0));
+                p.energy = e as f64;
+                p.latent_shift = sh as f64;
+                p.lane = if e >= 0.72 { "TJEP LIKELY_BLOCK -> STILL_ENFORCE" } else if e >= 0.35 { "TJEP DEEP_CHECK -> STILL_ENFORCE" } else { "TJEP LOW_RISK -> STILL_ENFORCE" };
+            }
+            ("200 OK", "application/json", "", JepaWorldModel::prediction_json(&p))
         } else if req_line.starts_with("POST /api/jepa/run_top") {
             let l = load_ledger(&st.ledger, 100).unwrap_or(crate::Ledger { charged: 100, refunded: 0, seen_keys: BTreeSet::new() });
             let probes = st.jepa.plan_attacks(l.refunded, l.charged, l.seen_keys.contains("k1"), st.denied_streak);
@@ -456,6 +508,7 @@ pub(crate) fn run_serve(log: &Path, port: u16, smoke: bool) -> Result<String, St
             st.next_id = 1;
             st.chaos_seq = 1;
             st.denied_streak = 0;
+            st.tjep_hist.clear();
             st.jepa = JepaWorldModel::trained_default();
             ("200 OK", "application/json", "", "{\"ok\":true,\"message\":\"Sandbox reset (ledger 0/100).\"}".into())
         } else {

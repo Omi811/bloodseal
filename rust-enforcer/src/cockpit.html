@@ -464,11 +464,13 @@ function renderAll(){
   bw.className = "badge " + (STATE.wasm_enabled ? "ok" : "info");
   if (STATE.jepa) {
     const j = STATE.jepa;
+    const t = STATE.tjep || { loaded: false };
     const bj = document.getElementById("bJepa");
-    bj.textContent = j.collapse_ok ? `JEPA ACC: ${Math.round(j.energy_acc * 100)}%` : "JEPA: COLLAPSE!";
+    bj.textContent = t.loaded ? `TJEP: ${Math.round(t.params / 1000)}K (${t.avg_us.toFixed(0)}us)` : (j.collapse_ok ? `JEPA ACC: ${Math.round(j.energy_acc * 100)}%` : "JEPA: COLLAPSE!");
     bj.className = "badge " + (j.collapse_ok ? "ok" : "bad");
+    const tjLine = t.loaded ? `\nactive      : Trace-JEPA TJEP (${t.params} params, d=${t.d}, z=${t.z}, ${t.avg_us.toFixed(1)} us/call)` : "\nactive      : Compact-JEPA fallback (381 params)";
     document.getElementById("jepaStats").textContent =
-      `arch        : ${j.arch}\ndims        : s=${j.s_dim} a=${j.a_dim} z=${j.z_dim}  ema_tau=${j.ema_tau}  vicreg_gamma=${j.vicreg_gamma}\nlatent_mse  : ${j.latent_mse.toFixed(5)}   std_min=${j.latent_std_min.toFixed(3)} (${j.collapse_ok ? "NO COLLAPSE" : "COLLAPSED!"})\nenergy_acc  : ${(j.energy_acc * 100).toFixed(1)}%   brier=${j.brier.toFixed(4)}   samples=${j.samples} (+${j.live_feedback} live)`;
+      `arch        : ${j.arch}${tjLine}\nlatent_mse  : ${j.latent_mse.toFixed(5)}   std_min=${j.latent_std_min.toFixed(3)} (${j.collapse_ok ? "NO COLLAPSE" : "COLLAPSED!"})\nenergy_acc  : ${(j.energy_acc * 100).toFixed(1)}%   brier=${j.brier.toFixed(4)}   samples=${j.samples} (+${j.live_feedback} live)`;
   }
   document.getElementById("pkBox").textContent = `alg: Ed25519\npubkey: ${STATE.pubkey}\nspec: refund-settlement-v1 / mcp-firewall-v1 / file-cleanup-v1`;
 
