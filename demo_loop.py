@@ -24,7 +24,9 @@ import dashboard
 import proposer
 
 ROOT = Path(__file__).resolve().parent
-RUST_BIN = ROOT / "rust-enforcer" / "target" / "debug" / ("bloodseal-enforcer.exe" if os.name == "nt" else "bloodseal-enforcer")
+_BIN_NAME = "bloodseal-enforcer.exe" if os.name == "nt" else "bloodseal-enforcer"
+_REL_BIN = ROOT / "rust-enforcer" / "target" / "release" / _BIN_NAME
+RUST_BIN = _REL_BIN if _REL_BIN.exists() else ROOT / "rust-enforcer" / "target" / "debug" / _BIN_NAME
 WASM_CLEAN = ROOT / "wasm-guest" / "target" / "refund_component.wasm"
 WASM_ROGUE = ROOT / "wasm-guest" / "target" / "rogue_component.wasm"
 WIT_FILE = ROOT / "contracts" / "bloodseal.wit"
