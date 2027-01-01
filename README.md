@@ -51,6 +51,8 @@ cd ..
 .\rust-enforcer\target\debug\bloodseal-enforcer.exe play
 # or non-interactive showcase:
 .\rust-enforcer\target\debug\bloodseal-enforcer.exe play --demo
+# deterministic Bloodshot-style SVG audit snapshot (--at rewinds to any seq):
+.\rust-enforcer\target\release\bloodseal-enforcer.exe snapshot-audit --log .\run_out\live_sandbox.jsonl --at 15 --svg snap.svg --assert-intact
 ```
 Supports quick chips `[1]`–`[8]` (valid refund, duplicate webhook, forged Ed25519 sig, over-refund, `shell.exec`, `../../secret.env`, unconfirmed `fs.trash`, rogue WIT component), Gemini-style step traces + `[g]` explanations, natural-language commands (`refund 25 key k4`, `exec whoami`, `read ../../.env`, `trash confirm`, `tamper 2`), and `[t]` time-travel tamper-ripple scrubbing.
 

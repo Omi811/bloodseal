@@ -10,7 +10,7 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::process::Command;
 
-use crate::{append_log, eval_cedar, enforce_refund, load_cedar_rules, load_policy, load_receipt, load_verifying_key, parse_json, verify_receipt, Policy, Receipt};
+use crate::{append_log, const_time_eq, eval_cedar, enforce_refund, load_cedar_rules, load_policy, load_receipt, load_verifying_key, parse_json, sha256_hex, verify_receipt, Policy, Receipt, GENESIS};
 
 // --- Feature #3: `guard` CLI wrapper ---
 pub(crate) fn run_guard(
@@ -151,5 +151,133 @@ pub(crate) fn run_proposal_host(args: &[String]) -> Result<String, String> {
             Ok("RECORDED".into())
         }
         other => Err(format!("unknown WIT proposal import: {other}")),
+    }
+}
+
+// --- Deterministic audit snapshot & fast SVG visual check (Bloodshot-style) ---
+pub(crate) fn run_snapshot_audit(log_path: &Path, at_seq: Option<u64>, svg_out: Option<&Path>, assert_intact: bool) -> Result<String, String> {
+    let text = std::fs::read_to_string(log_path).map_err(|e| e.to_string())?;
+    let mut expected_prev = GENESIS.to_owned();
+    let mut expected_seq = 1u64;
+    let mut chain_ok = true;
+    let mut broken_at: Option<u64> = None;
+    let mut head_hash = GENESIS.to_owned();
+    let mut counts = [0u64; 5]; // [ALLOWED, COMMITTED, NOOP, DENIED, ROLLED_BACK]
+    let mut bars: Vec<(u64, String, bool)> = Vec::new();
+    let mut last_seq = 0u64;
+
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let m = parse_json(line)?.as_obj()?.clone();
+        let seq = m.get("seq").ok_or("missing seq")?.as_num()?;
+        if let Some(limit) = at_seq { if seq > limit { break; } }
+        let ev = m.get("event").ok_or("missing event")?.as_str()?;
+        let det = m.get("detail").ok_or("missing detail")?.as_str()?;
+        let prev = m.get("prev_hash").ok_or("missing prev_hash")?.as_str()?;
+        let hash = m.get("hash").ok_or("missing hash")?.as_str()?;
+        let recomputed = sha256_hex(format!("{prev}|{seq}|{ev}|{det}").as_bytes());
+        let link_ok = seq == expected_seq && prev == expected_prev && const_time_eq(hash, &recomputed);
+        if chain_ok && !link_ok {
+            chain_ok = false;
+            broken_at = Some(seq);
+        }
+        match ev {
+            "ALLOWED" => counts[0] += 1,
+            "COMMITTED" => counts[1] += 1,
+            "NOOP_IDEMPOTENT" => counts[2] += 1,
+            "DENIED" => counts[3] += 1,
+            "ROLLED_BACK" => counts[4] += 1,
+            _ => {}
+        }
+        bars.push((seq, ev.to_owned(), chain_ok));
+        expected_prev = hash.to_owned();
+        head_hash = hash.to_owned();
+        expected_seq += 1;
+        last_seq = seq;
+    }
+
+    if let Some(out_path) = svg_out {
+        let status_txt = if chain_ok { "CHAIN: INTACT".to_owned() } else { format!("CHAIN: BROKEN @ #{}", broken_at.unwrap_or(0)) };
+        let status_col = if chain_ok { "#10b981" } else { "#ef4444" };
+        let mut svg = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 960 280\" width=\"960\" height=\"280\">\n\
+             <rect width=\"960\" height=\"280\" rx=\"14\" fill=\"#0b0d12\"/>\
+             <rect x=\"1\" y=\"1\" width=\"958\" height=\"278\" rx=\"13\" fill=\"none\" stroke=\"#262d3d\"/>\n\
+             <text x=\"28\" y=\"42\" fill=\"#eef2f7\" font-family=\"ui-sans-serif,system-ui,sans-serif\" font-size=\"20\" font-weight=\"700\" letter-spacing=\"1.5\">BLOODSEAL AUDIT SNAPSHOT</text>\n\
+             <text x=\"28\" y=\"64\" fill=\"#8a94a6\" font-family=\"ui-monospace,Consolas,monospace\" font-size=\"12\">seq 1..{last_seq}  |  events={}  |  head={}..</text>\n\
+             <rect x=\"728\" y=\"24\" width=\"204\" height=\"32\" rx=\"16\" fill=\"#121620\" stroke=\"{status_col}\"/>\
+             <text x=\"830\" y=\"44\" text-anchor=\"middle\" fill=\"{status_col}\" font-family=\"ui-monospace,Consolas,monospace\" font-size=\"12\" font-weight=\"700\">{status_txt}</text>\n",
+            bars.len(), &head_hash[..12.min(head_hash.len())]
+        );
+        let kpis = [("ALLOWED", counts[0], "#10b981"), ("COMMITTED", counts[1], "#22d3ee"), ("NOOP", counts[2], "#f59e0b"), ("DENIED", counts[3], "#ef4444"), ("ROLLED_BACK", counts[4], "#f97316")];
+        for (i, (label, val, col)) in kpis.iter().enumerate() {
+            let x = 28 + i * 184;
+            svg.push_str(&format!(
+                "<rect x=\"{x}\" y=\"86\" width=\"168\" height=\"64\" rx=\"10\" fill=\"#121620\" stroke=\"#262d3d\"/>\
+                 <text x=\"{}\" y=\"108\" fill=\"#8a94a6\" font-family=\"ui-sans-serif,system-ui,sans-serif\" font-size=\"11\">{label}</text>\
+                 <text x=\"{}\" y=\"136\" fill=\"{col}\" font-family=\"ui-monospace,Consolas,monospace\" font-size=\"24\" font-weight=\"700\">{val}</text>\n",
+                x + 14, x + 14
+            ));
+        }
+        svg.push_str("<rect x=\"28\" y=\"174\" width=\"904\" height=\"64\" rx=\"10\" fill=\"#121620\" stroke=\"#262d3d\"/>\n");
+        let n = bars.len().max(1);
+        let slot = (880.0 / n as f64).max(2.0);
+        let bw = (slot - 2.0).max(1.5).min(28.0);
+        for (i, (_seq, ev, ok)) in bars.iter().enumerate() {
+            let x = 40.0 + i as f64 * slot;
+            let col = if !*ok { "#ef4444" } else {
+                match ev.as_str() {
+                    "ALLOWED" => "#10b981",
+                    "COMMITTED" => "#22d3ee",
+                    "NOOP_IDEMPOTENT" => "#f59e0b",
+                    _ => "#ef4444",
+                }
+            };
+            let h = if !*ok { 44 } else { 32 };
+            let y = 224 - h;
+            svg.push_str(&format!("<rect x=\"{x:.1}\" y=\"{y}\" width=\"{bw:.1}\" height=\"{h}\" rx=\"2\" fill=\"{col}\"/>"));
+        }
+        svg.push_str("\n<text x=\"28\" y=\"260\" fill=\"#8a94a6\" font-family=\"ui-monospace,Consolas,monospace\" font-size=\"11\">Deterministic hash-chain timeline  (green=ALLOWED cyan=COMMITTED amber=NOOP red=DENIED/BROKEN)</text>\n</svg>\n");
+        std::fs::write(out_path, svg).map_err(|e| e.to_string())?;
+    }
+
+    let summary = format!(
+        "AUDIT_SNAP_OK seq={last_seq} events={} chain={} head={}.. allowed={} committed={} noop={} denied={} rolled_back={}",
+        bars.len(),
+        if chain_ok { "INTACT".to_owned() } else { format!("BROKEN@{}", broken_at.unwrap_or(0)) },
+        &head_hash[..12.min(head_hash.len())],
+        counts[0], counts[1], counts[2], counts[3], counts[4]
+    );
+    if assert_intact && !chain_ok {
+        return Err(format!("chain broken at seq {}", broken_at.unwrap_or(0)));
+    }
+    Ok(summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_audit_rewinds_detects_tamper_and_emits_svg() {
+        let dir = std::env::temp_dir().join(format!("bloodseal_snap_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("audit.jsonl");
+        let svg = dir.join("snap.svg");
+        append_log(&log, "ALLOWED", "a").unwrap();
+        append_log(&log, "COMMITTED", "b").unwrap();
+        append_log(&log, "DENIED", "c").unwrap();
+
+        let s2 = run_snapshot_audit(&log, Some(2), Some(&svg), true).unwrap();
+        assert!(s2.contains("seq=2 events=2 chain=INTACT"));
+        let content = std::fs::read_to_string(&svg).unwrap();
+        assert!(content.starts_with("<svg ") && content.contains("CHAIN: INTACT"));
+
+        let tampered = std::fs::read_to_string(&log).unwrap().replace("\"b\"", "\"TAMPERED_b\"");
+        std::fs::write(&log, tampered).unwrap();
+        assert!(run_snapshot_audit(&log, None, Some(&svg), true).is_err());
+        let bad_svg = std::fs::read_to_string(&svg).unwrap();
+        assert!(bad_svg.contains("CHAIN: BROKEN @ #2"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

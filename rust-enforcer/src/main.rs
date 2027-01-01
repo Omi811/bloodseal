@@ -650,6 +650,11 @@ fn main() -> ExitCode {
             extras::run_export_bsr(Path::new(flag(&args, "--receipt")?), Path::new(flag(&args, "--out")?))
         })(),
         Some("proposal-host") => extras::run_proposal_host(&args),
+        Some("snapshot-audit") => (|| -> Result<String, String> {
+            let at = opt_flag(&args, "--at").map(|s| s.parse::<u64>()).transpose().map_err(|e| e.to_string())?;
+            let svg = opt_flag(&args, "--svg").map(Path::new);
+            extras::run_snapshot_audit(Path::new(flag(&args, "--log")?), at, svg, has_flag(&args, "--assert-intact"))
+        })(),
         Some("check-action") => (|| -> Result<String, String> {
             let pk = load_verifying_key(Path::new(flag(&args, "--pubkey")?))?;
             let policy = load_policy(Path::new(flag(&args, "--policy")?))?;
