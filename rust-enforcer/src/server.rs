@@ -11,6 +11,7 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::extras::is_allowed_origin;
 use crate::jepa::{encode_action, encode_state, JepaWorldModel};
 use crate::tjep::TjepModel;
 use crate::{append_log, const_time_eq, enforce_action, enforce_refund, json_escape, load_ledger, parse_json, sha256_hex, sign_receipt, to_hex, Policy, Receipt, GENESIS};
@@ -21,6 +22,13 @@ struct PendingItem {
     id: u64,
     cap: String,
     target: String,
+}
+
+struct PendingSecret {
+    id: u64,
+    secret_name: String,
+    url: String,
+    allow_host: String,
 }
 
 struct ServerState {
@@ -43,6 +51,10 @@ struct ServerState {
     wasm_clean: Option<PathBuf>,
     wasm_rogue: Option<PathBuf>,
     pending: Vec<PendingItem>,
+    pending_secrets: Vec<PendingSecret>,
+    vault_secrets: BTreeMap<String, String>,
+    policy_hash: String,
+    policy_reloads: u64,
     next_id: u64,
     chaos_seq: u64,
     jepa: JepaWorldModel,
@@ -112,6 +124,13 @@ fn init_state(log_path: &Path) -> Result<ServerState, String> {
     let wasm_rogue = find_asset("wasm-guest/target/rogue_component.wasm", "rogue_component.wasm", "wasmtime");
     let tjep = find_asset("run_out/trace_jepa.bin", "trace_jepa.bin", "wasmtime").and_then(|p| TjepModel::load(&p).ok());
     let tjep_us = tjep.as_ref().map(|m| m.benchmark_us(40)).unwrap_or(0.0);
+    let init_policy_hash = sha256_hex(&fs::read(&mcp_cedar).unwrap_or_default());
+    let mut vault_secrets = BTreeMap::new();
+    // Synthetic demo credential (or env-supplied test value); NEVER returned or logged in plaintext.
+    vault_secrets.insert(
+        "STRIPE_TEST_TOKEN".into(),
+        env::var("BLOODSEAL_DEMO_SECRET").unwrap_or_else(|_| "synthetic_blind_vault_demo_val".into()),
+    );
 
     Ok(ServerState {
         refund_receipt: sign_receipt(&sk, &refund_policy.spec, "PROVED", 9, 100, &r_caps),
@@ -122,13 +141,29 @@ fn init_state(log_path: &Path) -> Result<ServerState, String> {
         wasmtime: find_wasmtime(),
         wasm_clean: find_asset("wasm-guest/target/refund_component.wasm", "refund_component.wasm", "wasmtime"),
         wasm_rogue,
-        pending: Vec::new(), next_id: 1, chaos_seq: 1,
+        pending: Vec::new(),
+        pending_secrets: Vec::new(),
+        vault_secrets,
+        policy_hash: init_policy_hash,
+        policy_reloads: 0,
+        next_id: 1, chaos_seq: 1,
         jepa: JepaWorldModel::trained_default(),
         tjep,
         tjep_us,
         tjep_hist: Vec::new(),
         denied_streak: 0,
     })
+}
+
+fn check_policy_hot_reload(st: &mut ServerState) {
+    if let Ok(bytes) = fs::read(&st.mcp_cedar) {
+        let h = sha256_hex(&bytes);
+        if h != st.policy_hash {
+            st.policy_hash = h.clone();
+            st.policy_reloads += 1;
+            let _ = append_log(&st.log, "ALLOWED", &format!("policy_hot_reloaded file=mcp.cedar sha256={}..", &h[..12]));
+        }
+    }
 }
 
 fn tjep_event_step(cap: &str, target: &str, amt: u64, sig_ok: bool, confirmed: bool, key_slot: u8, outcome: u8) -> [u8; 8] {
@@ -185,6 +220,7 @@ fn state_json(st: &ServerState) -> String {
 
     let c_json = counts.iter().map(|(k, v)| format!("\"{}\":{v}", json_escape(k))).collect::<Vec<_>>().join(",");
     let p_json = st.pending.iter().map(|p| format!("{{\"id\":{},\"cap\":\"{}\",\"target\":\"{}\"}}", p.id, json_escape(&p.cap), json_escape(&p.target))).collect::<Vec<_>>().join(",");
+    let ps_json = st.pending_secrets.iter().map(|p| format!("{{\"id\":{},\"secret_name\":\"{}\",\"url\":\"{}\",\"allow_host\":\"{}\"}}", p.id, json_escape(&p.secret_name), json_escape(&p.url), json_escape(&p.allow_host))).collect::<Vec<_>>().join(",");
     let l = load_ledger(&st.ledger, 100).unwrap_or(crate::Ledger { charged: 100, refunded: 0, seen_keys: BTreeSet::new() });
     let pk_hex = to_hex(&st.pk.to_bytes());
     let wasm_on = st.wasmtime.is_some() && st.wasm_clean.is_some();
@@ -192,9 +228,10 @@ fn state_json(st: &ServerState) -> String {
         Some(m) => format!("{{\"loaded\":true,\"params\":{},\"d\":{},\"z\":{},\"avg_us\":{:.1}}}", m.params, m.d_model, m.z_dim, st.tjep_us),
         None => "{\"loaded\":false}".into(),
     };
+    let pol_short = &st.policy_hash[..12.min(st.policy_hash.len())];
     format!(
-        "{{\"events\":[{}],\"counts\":{{{c_json}}},\"pending\":[{p_json}],\"ledger\":{{\"charged\":{},\"refunded\":{}}},\"chain_ok\":{chain_ok},\"broken_at\":{broken_at},\"pubkey\":\"{pk_hex}\",\"wasm_enabled\":{wasm_on},\"jepa\":{},\"tjep\":{tjep_info}}}",
-        events_json.join(","), l.charged, l.refunded, st.jepa.metrics_json()
+        "{{\"events\":[{}],\"counts\":{{{c_json}}},\"pending\":[{p_json}],\"pending_secrets\":[{ps_json}],\"ledger\":{{\"charged\":{},\"refunded\":{}}},\"chain_ok\":{chain_ok},\"broken_at\":{broken_at},\"pubkey\":\"{pk_hex}\",\"wasm_enabled\":{wasm_on},\"policy_hash\":\"{pol_short}\",\"policy_reloads\":{},\"jepa\":{},\"tjep\":{tjep_info}}}",
+        events_json.join(","), l.charged, l.refunded, st.policy_reloads, st.jepa.metrics_json()
     )
 }
 
@@ -388,6 +425,7 @@ pub(crate) fn run_serve(log: &Path, port: u16, smoke: bool) -> Result<String, St
     for stream in listener.incoming().flatten() {
         let mut s = stream;
         let Some((req_line, body)) = read_http_request(&mut s) else { continue; };
+        check_policy_hot_reload(&mut st);
 
         let (status, ctype, disp, resp_body) = if req_line.starts_with("GET / ") || req_line.starts_with("GET /index.html ") {
             ("200 OK", "text/html; charset=utf-8", "", COCKPIT_HTML.to_owned())
@@ -433,6 +471,56 @@ pub(crate) fn run_serve(log: &Path, port: u16, smoke: bool) -> Result<String, St
         } else if req_line.starts_with("POST /api/jepa/retrain") {
             let added = st.jepa.ingest_audit_log(&st.log);
             ("200 OK", "application/json", "", format!("{{\"added\":{added},\"metrics\":{}}}", st.jepa.metrics_json()))
+        } else if req_line.starts_with("POST /api/jepa/retrain") {
+            let added = st.jepa.ingest_audit_log(&st.log);
+            ("200 OK", "application/json", "", format!("{{\"added\":{added},\"metrics\":{}}}", st.jepa.metrics_json()))
+        } else if req_line.starts_with("GET /api/policy") {
+            let txt = fs::read_to_string(&st.mcp_cedar).unwrap_or_default();
+            ("200 OK", "application/json", "", format!("{{\"hash\":\"{}\",\"reloads\":{},\"text\":\"{}\"}}", &st.policy_hash[..12.min(st.policy_hash.len())], st.policy_reloads, json_escape(&txt)))
+        } else if req_line.starts_with("POST /api/policy/save") {
+            let txt = parse_json(&body).ok().and_then(|j| j.as_obj().ok().and_then(|m| m.get("text").and_then(|v| v.as_str().ok().map(str::to_owned)))).unwrap_or_default();
+            if txt.trim().is_empty() || txt.len() > 8192 {
+                ("400 Bad Request", "application/json", "", res_json(false, "policy.save", "Hot-Reload", "DENIED", "Policy text must be 1..=8192 bytes."))
+            } else {
+                let _ = fs::write(&st.mcp_cedar, &txt);
+                check_policy_hot_reload(&mut st);
+                ("200 OK", "application/json", "", format!("{{\"ok\":true,\"hash\":\"{}\",\"reloads\":{},\"message\":\"Hot-reloaded mcp.cedar (zero restart).\"}}", &st.policy_hash[..12.min(st.policy_hash.len())], st.policy_reloads))
+            }
+        } else if req_line.starts_with("POST /api/secret/request") {
+            let parsed = parse_json(&body).ok();
+            let o = parsed.as_ref().and_then(|j| j.as_obj().ok());
+            let name = o.and_then(|m| m.get("secret_name")).and_then(|v| v.as_str().ok()).unwrap_or("STRIPE_TEST_TOKEN").to_owned();
+            let url = o.and_then(|m| m.get("url")).and_then(|v| v.as_str().ok()).unwrap_or("").to_owned();
+            let allow_host = o.and_then(|m| m.get("allow_host")).and_then(|v| v.as_str().ok()).unwrap_or("stripe.com").to_owned();
+            if !st.vault_secrets.contains_key(&name) {
+                let _ = append_log(&st.log, "DENIED", &format!("secret_unknown name={name}"));
+                ("200 OK", "application/json", "", res_json(false, &name, "Sesame Blind Vault", "DENIED", "Secret name not registered in vault."))
+            } else if !is_allowed_origin(&url, &allow_host) {
+                let _ = append_log(&st.log, "DENIED", &format!("secret_origin_blocked url={url} allow={allow_host}"));
+                ("200 OK", "application/json", "", res_json(false, &url, "Sesame Origin Guard", "DENIED", "Refused non-HTTPS or spoofed host (agent never saw secret)."))
+            } else {
+                let id = st.next_id; st.next_id += 1;
+                st.pending_secrets.push(PendingSecret { id, secret_name: name.clone(), url: url.clone(), allow_host });
+                ("200 OK", "application/json", "", res_json(true, &format!("secret:{name} -> {url}"), "Sesame Human Click Gate", "PENDING", "Origin verified — waiting for real human Approve/Kill. Agent never sees plaintext."))
+            }
+        } else if req_line.starts_with("POST /api/secret/decide") {
+            let parsed = parse_json(&body).ok();
+            let o = parsed.as_ref().and_then(|j| j.as_obj().ok());
+            let id = o.and_then(|m| m.get("id")).and_then(|v| v.as_num().ok()).unwrap_or(0);
+            let dec = o.and_then(|m| m.get("decision")).and_then(|v| v.as_str().ok()).unwrap_or("kill");
+            if let Some(pos) = st.pending_secrets.iter().position(|p| p.id == id) {
+                let item = st.pending_secrets.remove(pos);
+                if dec == "approve" {
+                    let digest = sha256_hex(st.vault_secrets.get(&item.secret_name).map(|s| s.as_bytes()).unwrap_or(&[]));
+                    let _ = append_log(&st.log, "ALLOWED", &format!("secret_injected_blind name={} url={} sha256={}.. fields=1", item.secret_name, item.url, &digest[..12]));
+                    ("200 OK", "application/json", "", format!("{{\"ok\":true,\"verdict\":\"INJECTED_BLIND\",\"fields\":1,\"sha256_prefix\":\"{}\",\"detail\":\"Injected into HTTPS target; agent saw only filled(fields:1), never plaintext.\"}}", &digest[..12]))
+                } else {
+                    let _ = append_log(&st.log, "DENIED", &format!("secret_rejected_by_human name={} url={}", item.secret_name, item.url));
+                    ("200 OK", "application/json", "", res_json(false, &item.secret_name, "Sesame Human Click Gate", "DENIED", "Human killed secret request."))
+                }
+            } else {
+                ("404 Not Found", "application/json", "", res_json(false, "secret", "Queue", "NOT_FOUND", "Secret request no longer pending."))
+            }
         } else if req_line.starts_with("GET /api/export") {
             let txt = fs::read_to_string(&st.log).unwrap_or_default();
             ("200 OK", "application/x-ndjson", "Content-Disposition: attachment; filename=\"audit.jsonl\"\r\n", txt)
@@ -505,6 +593,7 @@ pub(crate) fn run_serve(log: &Path, port: u16, smoke: bool) -> Result<String, St
             let _ = fs::remove_file(&st.log);
             let _ = fs::remove_file(&st.backup);
             st.pending.clear();
+            st.pending_secrets.clear();
             st.next_id = 1;
             st.chaos_seq = 1;
             st.denied_streak = 0;

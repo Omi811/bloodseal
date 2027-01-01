@@ -671,6 +671,7 @@ fn main() -> ExitCode {
         Some("tjep-bench") => (|| -> Result<String, String> {
             let m = tjep::TjepModel::load(Path::new(flag(&args, "--model")?))?;
             let us = m.benchmark_us(200);
+            let max_us = opt_flag(&args, "--max-us").map(|s| s.parse::<f64>()).transpose().map_err(|e| e.to_string())?;
             let mut extra = String::new();
             if let Some(pp) = opt_flag(&args, "--parity") {
                 let raw = fs::read_to_string(pp).map_err(|e| e.to_string())?;
@@ -687,7 +688,38 @@ fn main() -> ExitCode {
                 if max_err > 1e-4 { return Err(format!("PARITY_FAIL max_abs_err={max_err:.7}")); }
                 extra = format!(" max_abs_err={max_err:.7}");
             }
+            if let Some(budget) = max_us {
+                if us > budget {
+                    return Err(format!("BENCH_FAIL avg_us={us:.1} exceeds --max-us {budget:.1}"));
+                }
+                extra.push_str(&format!(" budget_us={budget:.1}"));
+            }
             Ok(format!("TJEP_BENCH_OK params={} d={} z={} avg_us={us:.1}{extra}", m.params, m.d_model, m.z_dim))
+        })(),
+        Some("jepa-fuzz") => (|| -> Result<String, String> {
+            let model = opt_flag(&args, "--model").map(Path::new);
+            let steps: usize = opt_flag(&args, "--steps").map(|s| s.parse::<usize>()).transpose().map_err(|e| e.to_string())?.unwrap_or(1000);
+            let seed: u64 = opt_flag(&args, "--seed").map(|s| s.parse::<u64>()).transpose().map_err(|e| e.to_string())?.unwrap_or(42);
+            traces::run_fuzz_bench(model, steps, seed)
+        })(),
+        Some("check-origin") => (|| -> Result<String, String> {
+            let url = flag(&args, "--url")?;
+            let host = flag(&args, "--allow-host")?;
+            if extras::is_allowed_origin(url, host) {
+                Ok(format!("ORIGIN_OK url={url} host={host}"))
+            } else {
+                Err(format!("ORIGIN_BLOCKED url={url} allow_host={host}"))
+            }
+        })(),
+        Some("webhook-verify") => (|| -> Result<String, String> {
+            let env_name = flag(&args, "--secret-env")?;
+            let secret = env::var(env_name).map_err(|_| format!("env var {env_name} not set"))?;
+            let state = opt_flag(&args, "--state").map(Path::new);
+            extras::run_webhook_verify(secret.as_bytes(), flag(&args, "--payload")?, flag(&args, "--sig")?, flag(&args, "--key")?, state, Path::new(flag(&args, "--log")?))
+        })(),
+        Some("gateway-selftest") => (|| -> Result<String, String> {
+            let streams: usize = opt_flag(&args, "--streams").map(|s| s.parse::<usize>()).transpose().map_err(|e| e.to_string())?.unwrap_or(64);
+            extras::run_gateway_selftest(streams)
         })(),
         Some("jepa-eval") => (|| -> Result<String, String> {
             let mut m = jepa::JepaWorldModel::trained_default();

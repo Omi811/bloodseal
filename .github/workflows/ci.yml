@@ -32,12 +32,15 @@ jobs:
           node-version: '22'
       - run: npm install -g @informalsystems/quint
 
-      - name: Build & test Rust enforcer (Ed25519 + Cedar + rollback + audit log)
+      - name: Build & test Rust enforcer (Ed25519 + Cedar + rollback + audit log + v1.0 checks)
         working-directory: rust-enforcer
         run: |
           cargo test
-          cargo build
-          ./target/debug/bloodseal-enforcer play --demo
+          cargo build --release
+          ./target/release/bloodseal-enforcer play --demo
+          ./target/release/bloodseal-enforcer jepa-fuzz --steps 1000
+          ./target/release/bloodseal-enforcer gateway-selftest --streams 64
+          ./target/release/bloodseal-enforcer check-origin --url https://api.stripe.com/v1/refunds --allow-host stripe.com
 
       - name: Build & validate WIT WebAssembly components
         working-directory: wasm-guest

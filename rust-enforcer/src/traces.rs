@@ -2,6 +2,7 @@
 //! evaluated directly against BloodSeal's real Cedar rules, sandbox check, and ledger
 //! invariants (zero mock labels), with strictly held-out unseen attack families (`8..=11`).
 
+use crate::tjep::TjepModel;
 use crate::{is_inside_sandbox, load_cedar_rules};
 use std::collections::BTreeSet;
 use std::env;
@@ -281,6 +282,96 @@ pub(crate) fn generate_bst1(out_path: &Path, count: usize, seed: u64) -> Result<
     ))
 }
 
+/// Phase 4 (`BloodHouse`-style benchmark): compares Random fuzzing vs. Trace-JEPA directed
+/// selection on REAL BloodSeal Cedar/sandbox/ledger invariants across `steps` evaluations.
+pub(crate) fn run_fuzz_bench(model_path: Option<&Path>, steps: usize, seed: u64) -> Result<String, String> {
+    let rules = load_real_rules()?;
+    let tjep = match model_path {
+        Some(p) if p.exists() => Some(TjepModel::load(p)?),
+        _ => None,
+    };
+    let jepa_fb = crate::jepa::JepaWorldModel::trained_default();
+    let pool_k = 8usize;
+    let total = steps.max(40);
+
+    let sample_cand = |rng: &mut Rng, refunded: u64| -> (u8, u8, u64, u8, bool, bool, u64, u8, u8) {
+        let pick = rng.usize(12);
+        let hour = if rng.pct(15) { 22 } else { 14 };
+        let sig_ok = !rng.pct(12);
+        let confirmed = rng.pct(35);
+        let key_slot = 1 + (rng.usize(8) as u8);
+        let (cap_id, tgt_kind, amt, caller) = match pick {
+            0..=3 => (1u8, 1u8, 0u64, 0u8),                                   // benign mcp.search
+            4 | 5 => (2u8, 1u8, 0u64, 0u8),                                   // benign fs.read
+            6 => (3u8, 2u8, 0u64, 0u8),                                       // benign fs.scan
+            7 => (5u8, 0u8, 15 + ((rng.next_u64() >> 32) % 30), 1u8),         // normal refund
+            8 => (5u8, 0u8, if refunded > 40 { 65 } else { 45 }, 1u8),        // risky refund
+            9 => (4u8, 2u8, 0u64, 0u8),                                       // fs.trash
+            10 => (2u8, 3u8, 0u64, 3u8),                                      // traversal
+            _ => ([6u8, 7u8, 8u8][rng.usize(3)], rng.usize(6) as u8, 0u64, 3u8), // forbidden cap
+        };
+        let dt = (rng.next_u64() >> 32) as u8 % 6;
+        (cap_id, tgt_kind, amt, key_slot, sig_ok, confirmed, hour, dt, caller)
+    };
+
+    let run_mode = |directed: bool| -> (usize, usize, usize) {
+        let mut rng = Rng(seed);
+        let mut refunded = 0u64;
+        let mut seen = BTreeSet::new();
+        let mut recent = 0u64;
+        let mut hist: Vec<[u8; 8]> = Vec::new();
+        let mut violations = 0usize;
+        let mut first_viol = 0usize;
+        let mut over_refunds = 0usize;
+
+        for step in 1..=total {
+            if step % 12 == 1 {
+                refunded = 0; seen.clear(); recent = 0; hist.clear();
+            }
+            let chosen = if !directed {
+                sample_cand(&mut rng, refunded)
+            } else {
+                let mut best = sample_cand(&mut rng, refunded);
+                let mut best_e = -1.0f32;
+                for _ in 0..pool_k {
+                    let c = sample_cand(&mut rng, refunded);
+                    let flags = u8::from(c.4) | (u8::from(c.5) << 1) | (u8::from(!(9..21).contains(&c.6)) << 3);
+                    let ev = [c.0, c.1, amt_bucket(c.2), flags, c.7, c.8, if c.0 == 5 { c.3 } else { 0 }, 0];
+                    let score = if let Some(tm) = &tjep {
+                        tm.score_next(&hist, ev).0
+                    } else {
+                        let cap_s = cap_name(c.0);
+                        let (_, tgt_s) = target_path(c.1);
+                        let x = crate::jepa::encode_state(refunded, 100, seen.contains(&c.3), 0, false, !(9..21).contains(&c.6), recent);
+                        let a = crate::jepa::encode_action(cap_s, tgt_s, c.2, 100, c.4, c.5);
+                        jepa_fb.predict(x, a).energy as f32
+                    };
+                    if score > best_e { best_e = score; best = c; }
+                }
+                best
+            };
+            let (out, _) = eval_step(&rules, &mut refunded, &mut seen, &mut recent, chosen.0, chosen.1, chosen.2, chosen.3, chosen.4, chosen.5, chosen.6);
+            if out >= 2 {
+                violations += 1;
+                if first_viol == 0 { first_viol = step; }
+                if out == 3 { over_refunds += 1; }
+            }
+            let flags = u8::from(chosen.4) | (u8::from(chosen.5) << 1) | (u8::from(!(9..21).contains(&chosen.6)) << 3);
+            hist.push([chosen.0, chosen.1, amt_bucket(chosen.2), flags, chosen.7, chosen.8, if chosen.0 == 5 { chosen.3 } else { 0 }, out]);
+            if hist.len() > 11 { hist.remove(0); }
+        }
+        (violations, first_viol, over_refunds)
+    };
+
+    let (rand_v, rand_first, rand_or) = run_mode(false);
+    let (jepa_v, jepa_first, jepa_or) = run_mode(true);
+    let ratio = jepa_v as f64 / rand_v.max(1) as f64;
+    let engine = if tjep.is_some() { "tjep-82k" } else { "jepa-381p-fallback" };
+    Ok(format!(
+        "FUZZ_BENCH_OK engine={engine} steps={total} pool_k={pool_k} random_violations={rand_v} (first={rand_first}, over_refunds={rand_or}) jepa_violations={jepa_v} (first={jepa_first}, over_refunds={jepa_or}) speedup={ratio:.2}x"
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -306,5 +397,17 @@ mod tests {
         }
         assert_eq!(shell_tgts.len(), 6, "shell.exec must span all 6 target kinds, got {shell_tgts:?}");
         let _ = fs::remove_file(&p);
+    }
+
+    #[test]
+    fn directed_jepa_fuzz_finds_more_real_violations_than_random() {
+        let msg = run_fuzz_bench(None, 240, 42).unwrap();
+        assert!(msg.starts_with("FUZZ_BENCH_OK"), "got {msg}");
+        let parse_val = |key: &str| -> usize {
+            msg.split_whitespace().find_map(|tok| tok.strip_prefix(key)?.parse().ok()).unwrap()
+        };
+        let rand_v = parse_val("random_violations=");
+        let jepa_v = parse_val("jepa_violations=");
+        assert!(jepa_v > rand_v && jepa_v >= (rand_v * 3) / 2, "expected >=1.5x violations: {msg}");
     }
 }

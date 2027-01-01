@@ -10,7 +10,7 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::process::Command;
 
-use crate::{append_log, const_time_eq, eval_cedar, enforce_refund, load_cedar_rules, load_policy, load_receipt, load_verifying_key, parse_json, sha256_hex, verify_receipt, Policy, Receipt, GENESIS};
+use crate::{append_log, const_time_eq, eval_cedar, enforce_refund, load_cedar_rules, load_ledger, load_policy, load_receipt, load_verifying_key, parse_json, save_ledger_atomic, sha256_bytes, sha256_hex, to_hex, verify_receipt, Policy, Receipt, GENESIS};
 
 // --- Feature #3: `guard` CLI wrapper ---
 pub(crate) fn run_guard(
@@ -253,9 +253,162 @@ pub(crate) fn run_snapshot_audit(log_path: &Path, at_seq: Option<u64>, svg_out: 
     Ok(summary)
 }
 
+// --- Feature #6 (Sesame-style): strict HTTPS + exact host/subdomain origin guard ---
+pub(crate) fn is_allowed_origin(url: &str, allowed_host: &str) -> bool {
+    let Some(rest) = url.trim().strip_prefix("https://") else { return false; };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') { return false; } // block userinfo spoofing
+    let host = authority.split(':').next().unwrap_or("").trim_end_matches('.').to_ascii_lowercase();
+    let allowed = allowed_host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() || allowed.is_empty() { return false; }
+    host == allowed || host.ends_with(&format!(".{allowed}"))
+}
+
+// --- Feature #7a (webhook-hub parity): pure-Rust RFC 2104 HMAC-SHA256 ---
+pub(crate) fn hmac_sha256_hex(key: &[u8], msg: &[u8]) -> String {
+    let mut k_block = [0u8; 64];
+    if key.len() > 64 {
+        let kh = sha256_bytes(key);
+        k_block[..32].copy_from_slice(&kh);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Vec::with_capacity(64 + msg.len());
+    let mut outer = [0u8; 96];
+    for i in 0..64 {
+        inner.push(k_block[i] ^ 0x36);
+        outer[i] = k_block[i] ^ 0x5c;
+    }
+    inner.extend_from_slice(msg);
+    let inner_h = sha256_bytes(&inner);
+    outer[64..96].copy_from_slice(&inner_h);
+    to_hex(&sha256_bytes(&outer))
+}
+
+pub(crate) fn run_webhook_verify(
+    secret: &[u8],
+    payload: &str,
+    sig_hex: &str,
+    idem_key: &str,
+    state_path: Option<&Path>,
+    log_path: &Path,
+) -> Result<String, String> {
+    let expected = hmac_sha256_hex(secret, payload.as_bytes());
+    let provided = sig_hex.trim().to_ascii_lowercase();
+    if !const_time_eq(&expected, &provided) {
+        append_log(log_path, "DENIED", &format!("webhook_bad_hmac key={idem_key}"))?;
+        return Err("webhook HMAC-SHA256 signature mismatch".into());
+    }
+    if let Some(sp) = state_path {
+        let mut l = load_ledger(sp, 0)?;
+        if l.seen_keys.contains(idem_key) {
+            append_log(log_path, "NOOP_IDEMPOTENT", &format!("webhook_dup key={idem_key}"))?;
+            return Ok(format!("WEBHOOK_NOOP_IDEMPOTENT key={idem_key}"));
+        }
+        l.seen_keys.insert(idem_key.to_owned());
+        save_ledger_atomic(sp, &l)?;
+    }
+    let outbound_sig = hmac_sha256_hex(secret, format!("outbound|{idem_key}|{}", sha256_hex(payload.as_bytes())).as_bytes());
+    append_log(log_path, "ALLOWED", &format!("webhook_accepted key={idem_key} out_sig={}..", &outbound_sig[..12]))?;
+    Ok(format!("WEBHOOK_ACCEPTED key={idem_key} outbound_sig={outbound_sig}"))
+}
+
+// --- Feature #7b (llm-gateway parity): concurrent loopback stream self-test ---
+pub(crate) fn run_gateway_selftest(streams: usize) -> Result<String, String> {
+    use std::io::Read;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    let n = streams.clamp(1, 1024);
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    listener.set_nonblocking(false).map_err(|e| e.to_string())?;
+    let stop = AtomicBool::new(false);
+    let ok_count = AtomicUsize::new(0);
+    let t0 = Instant::now();
+
+    std::thread::scope(|sc| {
+        let srv = sc.spawn(|| {
+            let mut handled = 0usize;
+            while handled < n && !stop.load(Ordering::Relaxed) {
+                if let Ok((mut s, _)) = listener.accept() {
+                    let mut buf = [0u8; 256];
+                    let _ = s.read(&mut buf);
+                    let body = b"ok:stream";
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    let _ = s.write_all(resp.as_bytes()).and_then(|_| s.write_all(body));
+                    handled += 1;
+                }
+            }
+        });
+
+        let mut handles = Vec::with_capacity(n);
+        for chunk_start in (0..n).step_by(32) {
+            let chunk_end = (chunk_start + 32).min(n);
+            for _ in chunk_start..chunk_end {
+                let ok_ref = &ok_count;
+                handles.push(sc.spawn(move || {
+                    if let Ok(mut c) = TcpStream::connect(addr) {
+                        let _ = c.write_all(b"GET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+                        let mut out = String::new();
+                        if c.read_to_string(&mut out).is_ok() && out.ends_with("ok:stream") {
+                            ok_ref.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }));
+            }
+            for h in handles.drain(..) { let _ = h.join(); }
+        }
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+    });
+    let ok = ok_count.load(Ordering::Relaxed);
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    if ok != n {
+        return Err(format!("GATEWAY_SELFTEST_FAIL streams={n} ok={ok} failed={} ms={ms:.1}", n - ok));
+    }
+    Ok(format!("GATEWAY_SELFTEST_OK streams={n} ok={ok} failed=0 ms={ms:.1}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn origin_guard_blocks_spoofing_and_http() {
+        assert!(is_allowed_origin("https://api.stripe.com/v1/refunds", "stripe.com"));
+        assert!(is_allowed_origin("https://stripe.com/pay", "stripe.com"));
+        assert!(!is_allowed_origin("http://api.stripe.com/v1/refunds", "stripe.com"));
+        assert!(!is_allowed_origin("https://api.stripe.com.trap.net/x", "stripe.com"));
+        assert!(!is_allowed_origin("https://api.stripe.com@evil.net/x", "stripe.com"));
+        assert!(!is_allowed_origin("https://notstripe.com/", "stripe.com"));
+    }
+
+    #[test]
+    fn hmac_matches_rfc4231_and_webhook_dedupes_idempotently() {
+        // RFC 4231 Test Case 2: key="Jefe", data="what do ya want for nothing?"
+        assert_eq!(
+            hmac_sha256_hex(b"Jefe", b"what do ya want for nothing?"),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        let dir = std::env::temp_dir().join(format!("bloodseal_wh_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("wh.jsonl");
+        let st = dir.join("wh_state.json");
+        let sig = hmac_sha256_hex(b"secret-key", b"{\"evt\":\"refund\"}");
+        assert!(run_webhook_verify(b"secret-key", "{\"evt\":\"refund\"}", "deadbeef", "k1", Some(&st), &log).is_err());
+        assert!(run_webhook_verify(b"secret-key", "{\"evt\":\"refund\"}", &sig, "k1", Some(&st), &log).unwrap().starts_with("WEBHOOK_ACCEPTED"));
+        assert!(run_webhook_verify(b"secret-key", "{\"evt\":\"refund\"}", &sig, "k1", Some(&st), &log).unwrap().starts_with("WEBHOOK_NOOP_IDEMPOTENT"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gateway_loopback_selftest_handles_concurrent_streams() {
+        let msg = run_gateway_selftest(32).unwrap();
+        assert!(msg.starts_with("GATEWAY_SELFTEST_OK streams=32 ok=32 failed=0"));
+    }
 
     #[test]
     fn snapshot_audit_rewinds_detects_tamper_and_emits_svg() {

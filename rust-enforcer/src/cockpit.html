@@ -72,6 +72,7 @@
       </div>
     </div>
     <div class="badges">
+      <span class="badge info" id="bPolicy">POLICY: LIVE</span>
       <span class="badge info" id="bJepa">JEPA: READY</span>
       <span class="badge info">ED25519</span>
       <span class="badge info">CEDAR</span>
@@ -168,6 +169,14 @@
       <div class="card">
         <h2>Pending Human Approvals <span class="sub" id="pCount">(0)</span></h2>
         <div id="pendingBox"><div class="sub">No risky actions waiting. Click “Request fs.trash” to test the approve/kill gate.</div></div>
+        <h2 style="margin-top:16px">Blind Secret Gate (Sesame-Style)</h2>
+        <div class="sub" style="margin-bottom:8px">Agent requests a credential for an HTTPS origin. Human clicks Approve; agent receives only <code>fields: 1</code> — <strong>never plaintext</strong>.</div>
+        <div class="chips" style="margin-bottom:8px">
+          <button class="btn g" onclick="reqSecret('https://api.stripe.com/v1/refunds','stripe.com')">✓ api.stripe.com</button>
+          <button class="btn r" onclick="reqSecret('https://api.stripe.com.trap.net/steal','stripe.com')">✕ stripe.com.trap.net</button>
+          <button class="btn r" onclick="reqSecret('http://api.stripe.com/v1/refunds','stripe.com')">✕ http:// downgrade</button>
+        </div>
+        <div id="secretBox"><div class="sub">No secret injections pending.</div></div>
       </div>
     </div>
   </section>
@@ -235,10 +244,19 @@
         <h2>CLI Commands</h2>
         <div class="trace">bloodseal-enforcer play
 bloodseal-enforcer serve --log run_out\audit.jsonl --port 7777
-bloodseal-enforcer guard --cap ledger.read --target /ok -- cmd /c echo hi
-bloodseal-enforcer export-bsr --receipt r.json --out r.bsr
-bloodseal-enforcer policy-diff --old a.cedar --new b.cedar --log audit.jsonl
-py demo_loop.py --live --inject-bug --domain all</div>
+bloodseal-enforcer jepa-fuzz --model run_out\trace_jepa.bin --steps 1000
+bloodseal-enforcer tjep-bench --model run_out\trace_jepa.bin --max-us 400
+bloodseal-enforcer snapshot-audit --log run_out\live_sandbox.jsonl --at 15 --svg snap.svg --assert-intact
+bloodseal-enforcer check-origin --url https://api.stripe.com --allow-host stripe.com
+bloodseal-enforcer gateway-selftest --streams 64
+bloodseal-enforcer webhook-verify --secret-env WH_KEY --payload "{}" --sig &lt;hex&gt; --key k1 --log audit.jsonl</div>
+        <h2 style="margin-top:14px">Live Cedar Hot-Reload (<code>mcp.cedar</code>, zero restart)</h2>
+        <textarea id="polEditor" style="width:100%;height:86px;background:var(--bg);color:#cbd5e1;border:1px solid var(--ln);border-radius:8px;padding:8px;font:12px ui-monospace,monospace"></textarea>
+        <div class="row" style="margin-top:8px">
+          <button class="btn c" onclick="loadPolicy()">Load Current</button>
+          <button class="btn v" onclick="savePolicy()">↻ Save &amp; Hot-Reload</button>
+          <span class="sub" id="polMeta"></span>
+        </div>
         <div class="row" style="margin-top:12px">
           <a class="btn v" href="https://github.com/Omi811/bloodseal" target="_blank" style="text-decoration:none">Open github.com/Omi811/bloodseal ↗</a>
         </div>
@@ -262,6 +280,7 @@ let FILTER = "ALL";
 let ACTIVE_TAB = "jepa";
 let SEQ_B_EDITED = false;
 let LAST_PENDING_KEY = "";
+let LAST_SECRET_KEY = "";
 let LAST_PILLS_KEY = "";
 
 function toast(msg, isBad){
@@ -398,6 +417,35 @@ async function jepaRetrain(){
   await refresh();
 }
 
+async function reqSecret(url, allow_host){
+  const r = await api("/api/secret/request", { secret_name: "STRIPE_TEST_TOKEN", url, allow_host });
+  document.getElementById("trace").textContent =
+    `✦ Sesame Gate: ${r.verdict}\n    Origin: ${url}\n    Why   : ${r.detail}`;
+  toast(r.verdict, !r.ok);
+  await refresh();
+}
+
+async function decideSecret(id, decision){
+  const r = await api("/api/secret/decide", { id, decision });
+  document.getElementById("trace").textContent =
+    `✦ Secret #${id}: ${r.verdict}\n    Why: ${r.detail}` + (r.sha256_prefix ? `\n    Redacted SHA-256: ${r.sha256_prefix}.. (fields=${r.fields})` : "");
+  toast(r.verdict, !r.ok);
+  await refresh();
+}
+
+async function loadPolicy(){
+  const r = await api("/api/policy");
+  document.getElementById("polEditor").value = r.text || "";
+  document.getElementById("polMeta").textContent = `sha256=${r.hash || "-"} · reloads=${r.reloads || 0}`;
+}
+
+async function savePolicy(){
+  const r = await api("/api/policy/save", { text: document.getElementById("polEditor").value });
+  toast(r.message || r.detail || "Reloaded", !r.ok);
+  if (r.ok) document.getElementById("polMeta").textContent = `sha256=${r.hash} · reloads=${r.reloads}`;
+  await refresh();
+}
+
 function renderPills(){
   const pills = document.getElementById("pills");
   if (!pills || LAST_PILLS_KEY === FILTER) return;
@@ -462,6 +510,8 @@ function renderAll(){
   const bw = document.getElementById("bWasm");
   bw.textContent = STATE.wasm_enabled ? "WIT/WASM: ON" : "WIT/WASM: N/A";
   bw.className = "badge " + (STATE.wasm_enabled ? "ok" : "info");
+  const bp = document.getElementById("bPolicy");
+  if (bp && STATE.policy_hash) bp.textContent = `CEDAR: ${STATE.policy_hash.slice(0, 6)} (r${STATE.policy_reloads || 0})`;
   if (STATE.jepa) {
     const j = STATE.jepa;
     const t = STATE.tjep || { loaded: false };
@@ -495,6 +545,25 @@ function renderAll(){
       }
     }
   }
+  const sBox = document.getElementById("secretBox");
+  const sList = STATE.pending_secrets || [];
+  const sKey = JSON.stringify(sList);
+  if (sBox && sKey !== LAST_SECRET_KEY) {
+    LAST_SECRET_KEY = sKey;
+    sBox.innerHTML = "";
+    if (!sList.length) {
+      const d = document.createElement("div"); d.className = "sub"; d.textContent = "No secret injections pending."; sBox.appendChild(d);
+    } else {
+      for (const item of sList) {
+        const div = document.createElement("div"); div.className = "pending-item";
+        const txt = document.createElement("div"); txt.textContent = `#${item.id} ${item.secret_name} → ${item.url}`;
+        const btns = document.createElement("div"); btns.className = "row";
+        const ba = document.createElement("button"); ba.className = "btn g"; ba.textContent = "Inject Blind"; ba.onclick = () => decideSecret(item.id, "approve");
+        const bk = document.createElement("button"); bk.className = "btn r"; bk.textContent = "Kill"; bk.onclick = () => decideSecret(item.id, "kill");
+        btns.append(ba, bk); div.append(txt, btns); sBox.appendChild(div);
+      }
+    }
+  }
   if (!SEQ_B_EDITED && STATE.events.length > 0) {
     document.getElementById("seqB").value = String(STATE.events[STATE.events.length - 1].seq);
   }
@@ -508,6 +577,7 @@ document.getElementById("seqA").addEventListener("input", renderDiff);
 document.getElementById("seqB").addEventListener("input", () => { SEQ_B_EDITED = true; renderDiff(); });
 document.getElementById("cTarget").addEventListener("keydown", (e) => { if (e.key === "Enter") runCustom(); });
 refresh();
+loadPolicy();
 setInterval(refresh, 3000);
 </script>
 </body>

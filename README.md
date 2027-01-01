@@ -1,4 +1,4 @@
-# BloodSeal v0.8 — JEPA World Model + Proof-Carrying Runtime
+# BloodSeal v1.0 — JEPA World Model + Proof-Carrying Runtime
 
 ![BloodSeal Concept](assets/bloodseal-concept.jpg)
 
@@ -9,6 +9,8 @@ One zero-framework Rust binary (`bloodseal-enforcer serve --port 7777`) serving 
 0. **🧠 JEPA World Model (`src/jepa.rs`, `src/traces.rs`, `jepa-train/train.py`):**
    - Live in-binary structured-state **JEPA** (381 params, EMA target encoder + VICReg variance floor + Energy head) running *in front of* the vault — **never bypasses Ed25519/Cedar/Wasmtime/Rust.**
    - **Trace-JEPA Phase 1–3 (`src/traces.rs`, `jepa-train/train.py`, `src/tjep.rs`):** `gen-traces --count 50000` packs real Cedar/sandbox/ledger transitions into `BST1` binary shards (`5.0 MB`, raw event features only, unseen attack families `8..=11` held out). `train.py` trains an 82,385-param causal GRU **Trace-JEPA** (`unseen AUROC=0.9987` vs MLP `0.9995`, **`Brier=0.0427` vs `0.0736`**, **`ECE=0.0576` vs `0.1019`**, `eff_rank=22.1/32`) and exports SHA-256-verified `TJEP` weights (`323 KB`). `src/tjep.rs` loads & runs it in pure Rust with **zero ML crates** (`max_abs_err=0.0000001` vs PyTorch, `235–256 µs` full 8-step rollout in `--release`).
+   - **Phase 4 Directed Fuzzing (`jepa-fuzz`):** Benchmarks random vs. Trace-JEPA-directed probing against real Cedar/sandbox/ledger rules (`--steps 1000`).
+   - **Ecosystem Hardening (`v1.0.0`):** `bemd`-style hard `--max-us` budget gate on `tjep-bench`, **`Sesame`-style blind secret-injection gate** (HTTPS + exact-host guard, human click gate, zero plaintext returned), **`BloodShell`-style live `.cedar` hot-reload**, pure-Rust **RFC 2104 HMAC-SHA256 `webhook-verify`** (`webhook-hub` parity), **`gateway-selftest`** concurrent loopback stress check (`llm-gateway` parity), and `docs/REGISTRY.md`.
 
 1. **🛡 Agent Firewall:** Clickable attack simulator (`shell.exec`, `net.exfil`, `../../secret.env`, forged Ed25519 sig, rogue WIT component), custom policy runner, and **live Approve/Kill human confirmation queue**.
 2. **⚡ Fintech Chaos Gate:** Fires real 8-event UPI/webhook storms (duplicate retries, forged receipt, over-refund via Wasmtime, undeclared `fs.delete`) with live ledger meter & Ed25519 pubkey receipt card.
